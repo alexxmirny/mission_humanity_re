@@ -1,11 +1,11 @@
 {
   "schema": 1,
   "version": "0.2.0-rc7.1",
-  "issued_at": "2026-11-21T19:39:26Z",
+  "issued_at": "2026-12-06T11:26:39Z",
   "launcher": {
-    "version": "0.2.2",
-    "url": "https://github.com/alexxmirny/mission_humanity_re/releases/download/launcher-v0.2.2/mh_launcher.exe",
-    "sha256": "50a76101d597d5dde4d1ad82bfe96227a0a8a2186cb2d41fdcfc19cb9beac64e"
+    "version": "0.2.3",
+    "url": "https://github.com/alexxmirny/mission_humanity_re/releases/download/launcher-v0.2.3/mh_launcher.exe",
+    "sha256": "0ac2a66ebe7e74419f3763aa3632c0570965494f27ed2452ca8caec9f899f098"
   },
   "game": {
     "net": {
