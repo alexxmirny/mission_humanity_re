@@ -67,17 +67,19 @@ is no longer an accepted explanation for a difference. `fixture_replay.py verify
 ## Re-recording it
 
 The fixture becomes stale when the world schema, faithful recording format, hash manifest or
-input epoch changes. The2026-11-10 QORD2 cutover genuinely recaptured all six5000-step profiles
-under manifest95DC868F, world schema7EAA1059, input epoch2 and66 regions, with AI/enqueues enabled.
-The producer is the shipping bound hosted execution profile, not an independent all-original
-oracle. Four replay profiles have two independent hosted replay arms; two live profiles have
-independent live arms. All six pass the actual standalone DLL importer/replayer with asset
-absence reverified. Exact producing source/configuration/module fences are retained in
-`evidence:tmp_cleanup_2026-11-15/retained/rc21_patrol/fixtures_recovery_20261110/source_receipt.json`
-and `evidence:tmp_cleanup_2026-11-15/retained/rc21_patrol/fixtures_finalF_20261110/source_receipt.json`.
-The approved2026-11-15 cleanup removed the old producer trees; these are selected receipts,
-not a claim that whole prior trees remain. Immutable fixture manifest `run_dir`, `source_run`
-and `stream_from_run` fields remain historical provenance, not live input paths.
+input epoch changes. The2026-12-06 epoch3 cut genuinely recaptured all six5000-step profiles
+under manifest95DC868F, world schema7EAA1059 and66 regions, with AI/enqueues enabled.
+The producer is the current shipping-bound hosted profile, not the reported player's frozen
+package or an independent all-original oracle. Four replay profiles passed two independent
+hosted replay arms; both live profiles passed independent live arms. All six then passed the
+actual standalone DLL importer/replayer,5000/5000, with bank absence reverified.
+Exact module/source identity is hash-curated at
+`evidence:runs/20261206T032149_9a034ea81b62/74fb33a0fcec/payload/source_identity.json`
+(SHA256`6727d9c627a53e1dbdfb08763ad1e035b3dfa8f53289e1991ddf18822a5b3732`).
+The immutable fixture `run_dir`, `source_run` and `stream_from_run` fields describe that
+capture's provenance; they are not live input paths. Prior epoch2 artifacts were preserved.
+The historical2026-11-10 producer receipts named below are not available as current proof;
+their recorded hashes/provenance do not authenticate a newly rebuilt historical image.
 
 The2026-11-08 and2026-11-04/05 cuts are historical; preserved `fidelity.re_record` retains earlier
 lineage. Human-oracle migration separately requires complete freshly provisioned old/current
@@ -85,7 +87,7 @@ Native EOF comparisons:18317 tutorial and30042 campaign rows, original gameplay/
 preserved, and actual schema/observational-metadata differences explicitly evidenced.
 Do not replace whole-tape coverage with a passing bounded window.
 
-Current-image and metadata adjudication keepers are
+Historical-image and metadata adjudication references are
 `evidence:tmp_cleanup_2026-11-15/retained/rc22_followup/current_original_image_receipt.json`,
 the individual `metadata_adjudication.json` files under
 `evidence:tmp_cleanup_2026-11-15/retained/rc22_followup/fixture_origin_migration/runs/libref-replay-v1/`

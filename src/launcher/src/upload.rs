@@ -992,6 +992,7 @@ mod tests {
             last_run: None,
             crash: None,
             minidump: None,
+            include_windows_dumps: false,
             launcher_log: None,
             ini_path: None,
         };

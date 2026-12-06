@@ -14,7 +14,7 @@ The tool checks that off the session.json files and refuses otherwise, by name.
 A FIELD REPORT (mh.dll alone, no harness) carries mh.dll's own recording instead: mh_rec_orders.bin.gz +
 mh_rec_clock.bin.gz (desync/order_capture.h), mh_rec_seed.bin.gz (the step-1 seed, the harness's blob
 format) and mh_rec_hash.txt (the `state` hash every N match steps, desync/replay_record.h). Those are
-unpacked to tmp/replay_match/shipped/<leaf>/ and replayed the same way; the verdict is judged at the
+unpacked into the run's owned workspace and replayed the same way; the verdict is judged at the
 recorded checkpoints, and a divergence names the first bad checkpoint and the last good one. A complete
 harness segment wins over it; `--shipped` forces the shipped recording.
 
@@ -95,6 +95,7 @@ from __future__ import annotations
 
 import argparse
 import glob
+import hashlib
 import json
 import os
 import re
@@ -102,12 +103,16 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(REPO, "tools"))
 
 import _rundir  # noqa: E402 -- the run-dir name contract (SES8 + SES1)
 import mh_order_stream as order_stream
+import replay_contract
+import tmp_runs
+from replay_contract import Refusal
 
 SEG = {
     "orders": "mh_match_orders.bin",
@@ -147,7 +152,7 @@ REPLAY_FLAGS = {
     "replay_ai_off": 0,
     "synth_move": 0,
     "fixed_step": 0,
-    "region_hash_step": 1,
+    "region_hash_step": 0,
     "exit_on_stop": 1,
     "match_segment": 0,  # the replay's own session must not write a second segment beside it
 }
@@ -160,10 +165,6 @@ STEP_RE = re.compile(r"^(\d+) ([0-9A-Fa-f]{16}) ([0-9A-Fa-f]{16}) ([0-9A-Fa-f]{1
 OPEN_RE = re.compile(r"; \[match\] segment OPEN (\S+) at process step (\d+).*?step_base=(\d+)")
 CONFIG_RE = re.compile(r"; \[harness\] configuration \((\d)\)")
 ARM_RE = re.compile(r"; ==== mh replay harness armed: (.*?) ====")
-
-
-class Refusal(Exception):
-    """A named reason this folder cannot be replayed (not a divergence)."""
 
 
 # ---- reading a recording ------------------------------------------------------------------------
@@ -185,7 +186,10 @@ def parse_stream(text, base=0):
             continue
         m = STEP_RE.match(ln)
         if m:
-            steps[int(m.group(1)) - base] = tuple(x.upper() for x in m.groups()[1:])
+            step = int(m.group(1)) - base
+            if step in steps:
+                raise Refusal("duplicate reference step %d" % step)
+            steps[step] = tuple(x.upper() for x in m.groups()[1:])
     return steps, regs
 
 
@@ -204,8 +208,19 @@ def parse_hash_file(text):
                 meta = dict(every=int(m.group(1)), kind=int(m.group(2)), config=int(m.group(3)))
             continue
         p = ln.split()
-        if len(p) == 2 and p[0].isdigit() and re.fullmatch(r"[0-9A-Fa-f]{16}", p[1]):
-            steps[int(p[0])] = (None, None, p[1].upper())
+        if not p:
+            continue
+        if (
+            len(p) != 2
+            or not p[0].isdigit()
+            or int(p[0]) < 1
+            or not re.fullmatch(r"[0-9A-Fa-f]{16}", p[1])
+        ):
+            raise Refusal("malformed recorded checkpoint: " + ln[:120])
+        step = int(p[0])
+        if step in steps:
+            raise Refusal("duplicate recorded checkpoint %d" % step)
+        steps[step] = (None, None, p[1].upper())
     return meta, steps
 
 
@@ -391,25 +406,7 @@ def pick_vehicle(seg):
     return path if path and os.path.isfile(path) else DEFAULT_VEHICLE_SAVE
 
 
-_MF_SAVE, _MF_HASH = "MF_SAVE", "MF_HASH"
 RAW_FIXUPS = False  # --raw-fixups: import the trailer as recorded
-
-
-def _region_flags_by_name():
-    """{region name: set of MF_* flag names} from the generated registry (src/mh_dll/mh/addr/mh_regions.gen.h)."""
-    path = os.path.join(REPO, "src", "mh_dll", "mh", "addr", "mh_regions.gen.h")
-    with open(path, encoding="utf-8") as fh:
-        t = fh.read()
-    i = t.index("REGIONS[RID_COUNT] = {")
-    j = t.index("\n};", i)
-    out = {}
-    for m in re.finditer(
-        r'^\s*\{"([^"]+)", MH_STOCK_BASE\(0x[0-9a-f]+u\), \d+u, \d+u, \w+, static_cast<uint8_t>\(([^)]*)\)',
-        t[i:j],
-        re.M,
-    ):
-        out[m.group(1)] = set(x.strip() for x in m.group(2).split("|"))
-    return out
 
 
 def _block_names():
@@ -430,85 +427,170 @@ def _pointer_free_fixup_regions():
     return frozenset(re.findall(r"mh::state::(RID_\w+)", text[start:end]))
 
 
-def clean_scene_fixups(blob, flags=None, blocks=None):
-    """Return (blob, dropped, kept), removing false scalar-address fixups.
+def _scene_region_ids():
+    path = os.path.join(REPO, "src", "mh_dll", "mh", "addr", "mh_regions.gen.h")
+    with open(path, encoding="utf-8") as fh:
+        text = fh.read()
+    return {
+        name: int(number)
+        for name, number in re.findall(r"^\s*(RID_\w+)\s*=\s*(\d+)\s*,", text, re.M)
+    }
 
-    Remove all fixups targeting complete pointer-free scalar record arrays.
-    Elsewhere retain genuine REGION and own-module REBASE entries, removing
-    ambiguous PRESERVE/foreign-image coincidences in SAVE/HASH data.
-    Unknown schemas remain untouched; recognized malformed policy framing is refused.
-    """
+
+def _scene_schema(blocks, ids):
+    """Compute the native world schema over the supplied generated descriptors."""
+    h = 2166136261
+
+    def add(data):
+        nonlocal h
+        for byte in data:
+            h = ((h ^ byte) * 16777619) & 0xFFFFFFFF
+
     import struct
 
-    HDR = 96
-    if len(blob) < HDR or blob[:6] != b"MHWRLD":
-        return blob, 0, 0
-    nav_off, nav_len, fix_len = struct.unpack_from("<III", blob, 84)
-    if fix_len < 32 or nav_off == 0 or nav_off + nav_len + fix_len > len(blob):
-        return blob, 0, 0
-    t = nav_off + nav_len
-    magic, ver, nmod, nent = struct.unpack_from("<IHHI", blob, t)
-    if magic != 0x5846484D or ver != 1 or 32 + nmod * 40 + nent * 16 != fix_len:
-        return blob, 0, 0
-    flags = flags if flags is not None else _region_flags_by_name()
-    blocks = blocks if blocks is not None else _block_names()
-    # Generated lengths are minima for native-owned policy; read its actual framed extent.
+    add(struct.pack("<II", 2, len(blocks)))
+    for rid, minimum, name in blocks:
+        add(struct.pack("<II", ids[rid], minimum))
+        add(name.encode("ascii"))
+    return h
+
+
+def clean_scene_fixups(blob, blocks=None):
+    """Return (blob, dropped, kept), removing only proven scalar-holder fixups.
+
+    Validate recognized scene framing and the original trailer before rewriting.
+    Unknown pointer-bearing entries and all world/nav/extension bytes survive.
+    """
+    import struct
     import mp_analyze
 
-    o, i = HDR, 0
-    while o < nav_off and i < len(blocks):
-        if o + 8 > nav_off:
-            raise Refusal("scene has a truncated world-block header")
-        _rid, ln = struct.unpack_from("<II", blob, o)
-        rid_name, minimum, name = blocks[i]
-        end = o + 8 + ln
-        if end > nav_off:
-            raise Refusal("scene world block %s exceeds its payload" % name)
-        if rid_name in ("RID_STORAGE_POLICY", "RID_ORDER_TASKS", "RID_ORDER_CAMPAIGN"):
+    if len(blob) < 8 or blob[:8] != b"MHWRLD\x00\x01":
+        return blob, 0, 0
+    if len(blob) < 96:
+        raise Refusal("truncated scene header")
+    fmt, schema, count, payload_len = struct.unpack_from("<IIII", blob, 8)
+    if fmt != 2:
+        raise Refusal("unsupported scene format")
+    nav_off, nav_len, fix_len = struct.unpack_from("<III", blob, 84)
+    if not nav_off or nav_off != 96 + payload_len or nav_off + nav_len > len(blob):
+        raise Refusal("invalid scene navigation framing")
+    blocks = blocks if blocks is not None else _block_names()
+    ids = _scene_region_ids()
+    try:
+        expected_schema = _scene_schema(blocks, ids)
+        legacy_blocks = [
+            (rid, 96 if rid == "RID_ORDER_TASKS" and minimum == 128 else minimum, name)
+            for rid, minimum, name in blocks
+        ]
+        legacy_schema = _scene_schema(legacy_blocks, ids)
+    except (KeyError, UnicodeEncodeError, struct.error) as exc:
+        raise Refusal("invalid scene block descriptors") from exc
+    if count != len(blocks) or schema not in (expected_schema, legacy_schema):
+        raise Refusal("unrecognized scene schema")
+    if schema != expected_schema:
+        blocks = legacy_blocks
+
+    lengths = []
+    cursor = 96
+    native = {"RID_STORAGE_POLICY", "RID_ORDER_TASKS", "RID_ORDER_CAMPAIGN"}
+    for rid_name, minimum, name in blocks:
+        if cursor + 8 > nav_off:
+            raise Refusal("truncated scene block header")
+        rid, length = struct.unpack_from("<II", blob, cursor)
+        end = cursor + 8 + length
+        if rid != ids[rid_name] or end > nav_off:
+            raise Refusal("invalid scene block identity or extent: %s" % name)
+        if rid_name in native:
             try:
                 mp_analyze.seed_region_layout(
-                    blob[o + 8 : end],
+                    memoryview(blob)[cursor + 8 : end],
                     entries=[{"name": name, "region": rid_name[4:], "offset": 0, "size": minimum}],
                 )
             except ValueError as exc:
                 raise Refusal("scene %s framing: %s" % (name, exc)) from exc
-        elif ln != minimum:
-            return blob, 0, 0
-        o = end
-        i += 1
-    if o != nav_off or i != len(blocks):
+            if rid_name == "RID_ORDER_TASKS":
+                task_schema = struct.unpack_from("<I", blob, cursor + 12)[0]
+                if (minimum, task_schema) not in ((96, 1), (128, 2)):
+                    raise Refusal("scene order-task schema disagrees with world schema")
+        elif length != minimum:
+            raise Refusal("invalid scene block extent: %s" % name)
+        lengths.append(length)
+        cursor = end
+    if cursor != nav_off:
+        raise Refusal("scene block payload has trailing bytes")
+    if not fix_len:
         return blob, 0, 0
-    drop = [bool(flags.get(blocks[k][2], set()) & {_MF_SAVE, _MF_HASH}) for k in range(len(blocks))]
-    pointer_free_regions = _pointer_free_fixup_regions()
-    pointer_free = [rid in pointer_free_regions for rid, _minimum, _name in blocks]
-    mods = blob[t + 32 : t + 32 + nmod * 40]
-    ents = blob[t + 32 + nmod * 40 : t + fix_len]
-    keep = bytearray()
-    dropped = 0
-    for k in range(nent):
-        e = ents[k * 16 : (k + 1) * 16]
-        b, kind, module = struct.unpack_from("<HBB", e)
-        ours = False
+    t = nav_off + nav_len
+    if fix_len < 32 or t + fix_len > len(blob):
+        raise Refusal("truncated scene fixup trailer")
+    magic, ver, nmod, nent, checksum = struct.unpack_from("<IHHII", blob, t)
+    if (
+        magic != 0x5846484D
+        or ver != 1
+        or nmod > 64
+        or nent > 65536
+        or 32 + nmod * 40 + nent * 16 != fix_len
+    ):
+        raise Refusal("invalid scene fixup framing")
+    view = memoryview(blob)
+    mods = view[t + 32 : t + 32 + nmod * 40]
+    ents = view[t + 32 + nmod * 40 : t + fix_len]
+
+    def fnv(chunks):
+        value = 2166136261
+        for chunk in chunks:
+            for byte in chunk:
+                value = ((value ^ byte) * 16777619) & 0xFFFFFFFF
+        return value
+
+    if fnv((mods, ents)) != checksum:
+        raise Refusal("invalid scene fixup checksum")
+    index_by_rid = {ids[rid]: i for i, (rid, _, _) in enumerate(blocks)}
+    pointer_free = _pointer_free_fixup_regions()
+    dropped_offsets = []
+    for pos in range(0, len(ents), 16):
+        block, kind, module, offset, arg, arg2 = struct.unpack_from("<HBBIII", ents, pos)
+        if block >= len(blocks) or offset + 4 > lengths[block] or kind not in (1, 2, 3):
+            raise Refusal("invalid scene fixup entry")
+        if blocks[block][0] in native:
+            raise Refusal("fixup references a native-only holder")
+        if kind == 1:
+            pointee = index_by_rid.get(arg)
+            if pointee is None or blocks[pointee][0] in native or arg2 + 4 > lengths[pointee]:
+                raise Refusal("invalid scene fixup region target")
         if kind == 2:
             if module >= nmod:
                 raise Refusal("scene fixup references an absent module")
-            ours = bool(struct.unpack_from("<I", mods, module * 40 + 36)[0] & 1)
-        ambiguous = kind == 3 or (kind == 2 and not ours)
-        if b < len(drop) and (pointer_free[b] or (drop[b] and ambiguous)):
-            dropped += 1
-        else:
-            keep += e
+            size = struct.unpack_from("<I", mods, module * 40 + 32)[0]
+            if arg >= size:
+                raise Refusal("scene fixup module offset is out of bounds")
+        if blocks[block][0] in pointer_free:
+            dropped_offsets.append(pos)
+    dropped = len(dropped_offsets)
     kept = nent - dropped
-    h = 2166136261
-    for c in mods + bytes(keep):
-        h = ((h ^ c) * 16777619) & 0xFFFFFFFF
-    hdr = bytearray(blob[t : t + 32])
-    struct.pack_into("<II", hdr, 8, kept, h)  # entry_count, checksum
-    new_fix = 32 + nmod * 40 + kept * 16
-    out = bytearray(blob[:t]) + hdr + mods + keep
-    out += blob[t + fix_len :]  # Preserve the raised-capacity MHOV trailer byte-for-byte.
-    struct.pack_into("<I", out, 92, new_fix)
-    return bytes(out), dropped, kept
+    if not dropped:
+        return blob, 0, kept
+    keep = bytearray()
+    start = 0
+    for pos in dropped_offsets:
+        keep.extend(ents[start:pos])
+        start = pos + 16
+    keep.extend(ents[start:])
+    header = bytearray(view[t : t + 32])
+    struct.pack_into("<II", header, 8, kept, fnv((mods, keep)))
+    new_fix_len = 32 + len(mods) + len(keep)
+    out = b"".join(
+        (
+            view[:92],
+            struct.pack("<I", new_fix_len),
+            view[96:t],
+            header,
+            mods,
+            keep,
+            view[t + fix_len :],
+        )
+    )
+    return out, dropped, kept
 
 
 def scene_build_mismatch(blob_path, lane):
@@ -651,7 +733,7 @@ def _segments_config(path):
     return int(m.group(1)) if m else None
 
 
-def resolve_shipped(path, sj=None):
+def resolve_shipped(path, sj=None, workdir=None):
     """A session folder holding mh.dll's own recording (mh_rec_*) -> a resolve() dict whose reference
     stream is the hash checkpoints (mh_rec_hash.txt), not a harness log."""
     sj = sj if sj is not None else _session_json(path)
@@ -659,9 +741,7 @@ def resolve_shipped(path, sj=None):
     meta, steps = parse_hash_file(_read_text(hp)) if hp else ({}, {})
     sp = _ship_file(path, SHIP["segments"])
     segs, sanity = parse_segments(_read_text(sp)) if sp else ({}, [])
-    files = stage_shipped(
-        path, os.path.join(REPO, "tmp", "replay_match", "shipped", os.path.basename(path))
-    )
+    files = stage_shipped(path, replay_contract.child_dir(workdir, "shipped"))
     return dict(
         kind="shipped",
         dir=path,
@@ -672,6 +752,7 @@ def resolve_shipped(path, sj=None):
         slot=(sj or {}).get("slot"),
         lockstep=bool((sj or {}).get("lockstep_step_ms")),
         role=(sj or {}).get("role"),
+        session_kind=(sj or {}).get("mode"),
         config=meta.get("config") or _segments_config(sp),
         arm={},
         ref="",
@@ -720,11 +801,7 @@ def kind_refusal(judged_kind, replay_log_text, judged_label="the recording"):
 
 
 def _session_json(d):
-    try:
-        with open(os.path.join(d, "session.json"), encoding="utf-8") as fh:
-            return json.load(fh)
-    except (OSError, ValueError):
-        return None
+    return replay_contract.session_json(d)
 
 
 def sessions_of_process(logs_dir, proc_leaf):
@@ -754,9 +831,9 @@ def is_shipped_only(path):
     return has_ship and not has_harness
 
 
-def locate_recording(path, session=None):
+def locate_recording(path, session=None, workdir=None):
     """A field report (the folder the launcher built, or its .zip) or a session folder -> (the session
-    folder to replay, a note). A zip is unpacked once under tmp/replay_match/unzip/. A report holds its
+    folder to replay, a note). A zip is unpacked in this run's owned workspace. A report holds its
     sessions at logs/<session>/; the one replayed is --session, else the newest that carries a recording
     (every session is listed so a different one can be named)."""
     import zipfile
@@ -764,12 +841,7 @@ def locate_recording(path, session=None):
     p = os.path.abspath(path.rstrip("\\/"))
     note = ""
     if os.path.isfile(p) and p.lower().endswith(".zip"):
-        dst = os.path.join(
-            REPO, "tmp", "replay_match", "unzip", os.path.splitext(os.path.basename(p))[0]
-        )
-        if os.path.isdir(dst):
-            shutil.rmtree(dst)
-        os.makedirs(dst)
+        dst = replay_contract.child_dir(workdir, "unzip")
         with zipfile.ZipFile(p) as z:
             z.extractall(dst)
         note = "  unpacked %s -> %s" % (p, dst)
@@ -803,7 +875,7 @@ def locate_recording(path, session=None):
     return os.path.join(logs, pick), note
 
 
-def resolve(path, shipped=False):
+def resolve(path, shipped=False, workdir=None):
     """The recording in `path` -> dict(kind, files{orders,clock,seed,log}, base, map, config, ...).
 
     Precedence: a complete harness segment, then mh.dll's shipped recording (mh_rec_*; `shipped=True`
@@ -815,7 +887,7 @@ def resolve(path, shipped=False):
     sj = _session_json(path)
     has_ship = all(_ship_file(path, SHIP[k]) for k in ("orders", "clock", "seed"))
     if shipped:
-        return resolve_shipped(path, sj)  # stage_shipped names what is missing
+        return resolve_shipped(path, sj, workdir)
     if os.path.isfile(os.path.join(path, SEG["log"])) or os.path.isfile(
         os.path.join(path, SEG["orders"])
     ):
@@ -824,7 +896,7 @@ def resolve(path, shipped=False):
             SEG[k] for k in ("orders", "clock", "seed", "log") if not os.path.isfile(files[k])
         ]
         if missing and has_ship:
-            return resolve_shipped(path, sj)
+            return resolve_shipped(path, sj, workdir)
         if missing:
             raise Refusal(
                 "segment incomplete, missing %s -- the recorder ran without order_mode=1 "
@@ -851,6 +923,7 @@ def resolve(path, shipped=False):
             slot=(sj or {}).get("slot"),
             lockstep=bool((sj or {}).get("lockstep_step_ms")),
             role=(sj or {}).get("role"),
+            session_kind=(sj or {}).get("mode"),
             config=config_of(arm),
             arm=arm_flags(arm),
             ref=log,
@@ -859,10 +932,10 @@ def resolve(path, shipped=False):
             hash_kind=hash_kind_of(log, arm),
         )
     if has_ship:
-        return resolve_shipped(path, sj)
+        return resolve_shipped(path, sj, workdir)
     # a session folder without a segment (pre-SES7) -> its process folder
     if sj and sj.get("process_dir") and not os.path.isfile(os.path.join(path, PROC["orders"])):
-        return resolve(os.path.join(logs_dir, sj["process_dir"]))
+        return resolve(os.path.join(logs_dir, sj["process_dir"]), workdir=workdir)
     files = {k: os.path.join(path, v) for k, v in PROC.items()}
     missing = [PROC[k] for k in ("orders", "clock", "seed", "log") if not os.path.isfile(files[k])]
     if missing:
@@ -897,6 +970,7 @@ def resolve(path, shipped=False):
         slot=played[0][1].get("slot"),
         lockstep=bool(played[0][1].get("lockstep_step_ms")),
         role=played[0][1].get("role"),
+        session_kind=played[0][1].get("mode"),
         config=config_of(ref),
         arm=arm,
         ref=ref,
@@ -1012,43 +1086,6 @@ def compare(ref_steps, ref_regs, rep_steps, rep_regs, names=None, excluded=froze
             if x != y and i not in excluded:
                 regions.append(names[i] if names and i < len(names) else "col%d" % i)
     return dict(common=len(common), first=first, what=what, regions=regions, last_ok=last_ok)
-
-
-def verdict_text(rec, res, min_steps):
-    if res["common"] < min_steps:
-        return (
-            False,
-            "REFUSED: only %d common step(s) (< %d) -- the replay did not run far enough"
-            % (
-                res["common"],
-                min_steps,
-            ),
-        )
-    ship = (rec or {}).get("kind") == "shipped"
-    if res["first"] is None:
-        if ship:
-            return True, (
-                "IDENTICAL: state agrees at all %d recorded hash checkpoint(s) (mh_rec_hash.txt)"
-                % res["common"]
-            )
-        return True, "IDENTICAL: state + clock agree at all %d common step(s)" % res["common"]
-    if ship:
-        return False, (
-            "DIVERGED at hash checkpoint match step %d (state); the last agreeing checkpoint is %s "
-            "-- the divergence is in steps %s..%d (a field recording has no per-region hashes)"
-            % (
-                res["first"],
-                res["last_ok"] if res["last_ok"] is not None else "none",
-                (res["last_ok"] + 1) if res["last_ok"] is not None else 1,
-                res["first"],
-            )
-        )
-    where = (
-        " regions: %s" % ", ".join(res["regions"])
-        if res["regions"]
-        else " (no R lines on both sides at that step)"
-    )
-    return False, "DIVERGED at match step %d (%s);%s" % (res["first"], res["what"], where)
 
 
 def judge_state_recording(rec_path, rep_path):
@@ -1229,15 +1266,34 @@ def walk_script(row, label, plan=None):
     )
 
 
-def provision_lane(config):
-    import ui_test
+def provision_lane(config, workdir, dll):
+    import lane_alloc
+    import make_lane
 
-    lane = ui_test._solo_lane_dir("mhreplay_c%d" % config)
-    lib = os.path.join(lane, "libmh.dll")
-    if config == 1 and os.path.isfile(lib):
-        os.remove(lib)  # configuration (1): no spine; refresh_satellites will not put it back
-    if config == 2 and not os.path.isfile(lib):
-        shutil.copy(os.path.join(REPO, "src", "mh_dll", "Release", "libmh.dll"), lib)
+    slot = lane_alloc.tree_slot()
+    if slot is None:
+        raise Refusal("no free per-tree replay lane")
+    lane = os.path.join(workdir, "lane")
+    if os.path.lexists(lane):
+        raise Refusal("replay lane destination already exists; use a fresh owned workspace")
+    make_lane.main(
+        [
+            "--dst",
+            lane,
+            "--lane",
+            str(slot),
+            "--port",
+            str(6300 + slot),
+            "--headless",
+            "--stock-exe",
+            "--dll",
+            dll,
+            "--module-dir",
+            os.path.dirname(dll),
+        ]
+        + (["--omit-satellite", "libmh.dll"] if config == 1 else [])
+    )
+    tmp_runs.register(lane)
     return lane
 
 
@@ -1303,10 +1359,14 @@ def replay_flags(rec, steps, seat=-1, extra=None, session_mode=-1):
 
 
 def auto_session_mode(rec):
-    """tooling:TL-REPLAY-BM: the SESSION_MODE the recorded sim BODY ran in, from session.json.
-    role=solo (one process, no peer) ran mode 2 even though the config carries lockstep_step_ms (it is
-    a config value, not a statement about the session); a hosted/joined match ran mode 3. A recording
-    with neither signal leaves the replay's own (-1)."""
+    """Select the current session's native body, not the process launch role."""
+    current = rec.get("session_kind")
+    if current is not None:
+        modes = {"host": 3, "client": 3, "campaign": 1, "tutorial": 2, "skirmish": 2, "solo": 2}
+        if not isinstance(current, str) or current not in modes:
+            raise Refusal("unsupported recorded strategic session kind: %r" % current)
+        return modes[current]
+    # Older records lack the current-session discriminator.
     if rec.get("role") == "solo":
         return 2
     return 3 if rec.get("lockstep") else -1
@@ -1606,11 +1666,6 @@ def video_fragment(resolution, outdir):
     return path
 
 
-def merge_net_extra(user_extra, gp_extra):
-    """The user's pairs first, the replayed gameplay after; gp_extra already omits every key the user set."""
-    return ";".join(x for x in (user_extra.strip(";"), gp_extra) if x)
-
-
 def slice_from_step(rec, step, outdir):
     """tooling:PT-FIX1 (--from-keyframe): stage the replay inputs for a replay that STARTS at match step
     `step` instead of step 1, into `outdir`. -> dict(files=<rec files with orders/clock/seed swapped>, base).
@@ -1675,126 +1730,90 @@ def run_replay(
     session_mode=-1,
     extra_ini=(),
     dll="",
+    harness_dll="",
+    workdir=None,
 ):
     import make_lane
     import ui_test
 
+    workdir = replay_contract.workdir(workdir)
     try:
         samples = order_stream.load(
             rec["files"]["orders"], first_step=1, steps=clock_steps(rec["files"]["clock"])
         )
         if len(samples) < steps * 2:
             raise Refusal("requested replay steps have missing HASH/ENTRY samples")
-    except order_stream.Error as e:
-        raise Refusal(str(e)) from e
-
-    if dll:  # replay with THIS build's modules (a scene dump replays only with the build that recorded it)
-        ui_test.DLL_OVERRIDE = os.path.abspath(dll)
-    module_dir = os.path.dirname(os.path.abspath(ui_test.g_dll()))
-    required_modules = ["mh_harness.dll"]
-    if config == 2:
-        required_modules.append("libmh.dll")
-    for name in required_modules:
-        source = os.path.join(module_dir, name)
-        if not os.path.isfile(source):
-            raise Refusal(
-                "replay requires %s beside the selected mh.dll (%s); "
-                "a pre-existing lane copy is not a matching diagnostic module. "
-                "Use an owned diagnostic bundle containing the exact game DLLs "
-                "and a compatible harness; leave the shipping package unchanged."
-                % (name, module_dir)
-            )
-    lane = provision_lane(config)
-    for name in required_modules:
-        shutil.copyfile(os.path.join(module_dir, name), os.path.join(lane, name))
-    for k, dst in LANE_NAME.items():
-        shutil.copyfile(rec["files"][k], os.path.join(lane, dst))
-    # field-report scene dump: a recorded world blob is imported over the carrier scene at the seed step
-    wb_dst = os.path.join(lane, "mh_world_in.bin")
-    if os.path.isfile(wb_dst):
-        os.remove(wb_dst)
+    except order_stream.Error as exc:
+        raise Refusal(str(exc)) from exc
+    replay_contract.clocks(rec["files"]["clock"], steps=steps)
+    selected_dll = os.path.abspath(dll or ui_test.g_dll())
+    package = replay_contract.package_files(selected_dll, harness_dll or None, config)
+    bundle = replay_contract.child_dir(workdir, "package")
+    for name, source in package.items():
+        shutil.copyfile(source, os.path.join(bundle, name))
+    selected_dll = os.path.join(bundle, "mh.dll")
+    lane = provision_lane(config, workdir, selected_dll)
+    for name, source in package.items():
+        shutil.copyfile(source, os.path.join(lane, name))
+    staged = dict(package)
+    for key, name in LANE_NAME.items():
+        shutil.copyfile(rec["files"][key], os.path.join(lane, name))
+        staged[name] = rec["files"][key]
+    wb = None
     if rec.get("world_blob"):
-        with open(rec["world_blob"], "rb") as fh:
-            wb = fh.read()
+        with open(rec["world_blob"], "rb") as stream:
+            wb = stream.read()
         if not RAW_FIXUPS:
             wb, dropped, kept = clean_scene_fixups(wb)
-            if dropped:
-                print(
-                    "  scene dump: dropped %d false scalar-address fixup entr%s "
-                    "(pointer-free arrays or ambiguous SAVE/HASH data), kept %d "
-                    "-- recorded payload bytes are unchanged"
-                    % (dropped, "y" if dropped == 1 else "ies", kept)
-                )
-        with open(wb_dst, "wb") as fh:
-            fh.write(wb)
+            print("  scene fixups: dropped=%d kept=%d; payload unchanged" % (dropped, kept))
+        scene_input = os.path.join(workdir, "scene_input.bin")
+        with open(scene_input, "wb") as stream:
+            stream.write(wb)
+        shutil.copyfile(scene_input, os.path.join(lane, "mh_world_in.bin"))
+        staged["mh_world_in.bin"] = scene_input
         extra = list(extra or []) + ["world_in=1"]
-        ui_test.refresh_satellites(
-            lane
-        )  # the lane's copies are what the launch will deploy: compare THOSE
-        if os.path.isfile(os.path.join(lane, "mh.dll")):
-            # the launch deploys it; compare THAT build, not the copy a previous replay left in the (reused) lane --
-            # without --dll the Release build is what the launch deploys, and a stale lane copy refused every dump
-            # recorded by the current build (found by the rep_fidelity row, 2026-10-18)
-            shutil.copy(ui_test.g_dll(), os.path.join(lane, "mh.dll"))
-        if dll and os.path.isfile(os.path.join(lane, "mh.dll")):
-            # every other module the lane already carries (mh_net_udp.dll is not a refreshed satellite)
-            src_dir = os.path.dirname(ui_test.g_dll())
-            for name in os.listdir(src_dir):
-                if name.lower().endswith(".dll") and name != "mh.dll":
-                    dst_f = os.path.join(lane, name)
-                    if os.path.isfile(dst_f):
-                        shutil.copy(os.path.join(src_dir, name), dst_f)
-        why = scene_build_mismatch(wb_dst, lane)
+        why = scene_build_mismatch(scene_input, lane)
         if why:
-            print("replay_match_segment: REFUSED -- " + why)
-            sys.exit(2)
+            raise Refusal(why)
     if map_file:
         lane_add_map(lane, map_file)
+        staged["Maps/" + os.path.basename(map_file)] = map_file
     scene = rec.get("scene_save")
-    if scene:  # rc9.4 --segment: the scene is a save, not the lobby
+    if scene:
         import time
 
-        sd = os.path.join(lane, "save")
-        os.makedirs(sd, exist_ok=True)
-        dst = os.path.join(sd, os.path.basename(scene))
-        shutil.copyfile(scene, dst)
-        now = time.time() + 60  # the newest save = the Load dialog's preselected row
-        os.utime(dst, (now, now))
+        save_dir = os.path.join(lane, "save")
+        os.makedirs(save_dir, exist_ok=True)
+        save_name = os.path.basename(scene)
+        save_dst = os.path.join(save_dir, save_name)
+        shutil.copyfile(scene, save_dst)
+        now = time.time() + 60
+        os.utime(save_dst, (now, now))
+        staged["save/" + save_name] = scene
         row, label = 0, None
     else:
         row, label = map_row(os.path.join(lane, "Maps"), rec.get("map"))
     if row is None:
-        raise Refusal(
-            "map %r is not in this lane's Maps\\ -- cannot load the recorded map (a downloaded "
-            "map: pass it with --map-file)" % rec["map"]
-        )
-    tmpd = os.path.join(REPO, "tmp", "replay_match")
-    os.makedirs(tmpd, exist_ok=True)
-    script = os.path.join(tmpd, "replay_walk.txt")
-    players = None if (rec.get("legacy_roster") or scene) else seed_players(rec["files"]["seed"])
+        raise Refusal("recorded map is not in this private lane; use --map-file")
+    script = os.path.join(workdir, "replay_walk.txt")
+    players = None if rec.get("legacy_roster") or scene else seed_players(rec["files"]["seed"])
     plan = roster_of(players) if players else None
-    if scene:
-        print("  scene: %s" % rec.get("scene_note"))
-    elif plan:
-        print(
-            "  roster (from the seed): "
-            + ", ".join(
-                "%d=%s %r team %s" % (p["slot"], p["kind"], p["name"], p.get("team")) for p in plan
-            )
-        )
-        note = roster_note(plan, _session_json(rec.get("snap_dir") or rec["dir"]))
-        if note:
-            print("  note: " + note)
-    else:
-        print(
-            "  roster: legacy walk (one computer in slot 1): --legacy-roster or an unreadable seed"
-        )
-    with open(script, "w", encoding="ascii", newline="\n") as fh:
-        fh.write(load_walk_script() if scene else walk_script(row, label, plan))
+    with open(script, "w", encoding="ascii", newline="\n") as stream:
+        stream.write(load_walk_script() if scene else walk_script(row, label, plan))
+    staged[os.path.basename(script)] = script
     flags = replay_flags(rec, steps, seat, extra, session_mode)
+    for key, value in (("replay_terminal", 1), ("gameover_stop", 0)):
+        if key in flags and str(flags[key]) != str(value):
+            raise Refusal("strict replay requires %s=%d" % (key, value))
+        flags[key] = value
+    if int(flags["stop_step"]) != steps:
+        raise Refusal("strict replay stop_step must equal the selected recorded interval")
     sess_dir = rec.get("snap_dir") or rec["dir"]
-    session = _session_json(sess_dir)
+    session = _session_json(sess_dir) or {}
     flags["replay_lobby_speed_pct"] = recorded_lobby_speed(session)
+    body_mode = int(flags.get("replay_session_mode", -1))
+    if body_mode < 0:
+        raise Refusal("strict replay requires explicit or recorded body session mode")
     ident = make_lane.read_identity(lane)
     argv = [
         sys.executable,
@@ -1802,6 +1821,9 @@ def run_replay(
         script,
         "--harness",
         "--require-harness-binding",
+        "--require-replay-terminal",
+        "--replay-terminal-clock",
+        replay_contract.clocks(rec["files"]["clock"], steps=steps).bits(steps - 1),
         "--steps",
         str(steps),
         "--harness-extra",
@@ -1809,7 +1831,7 @@ def run_replay(
         "--host-dir",
         lane,
         "--port",
-        str(6300 + int(ident.get("lane") or 0)),
+        str(ident["port"]),
         "--timeout",
         str(timeout),
         "--timeout-frames",
@@ -1817,90 +1839,125 @@ def run_replay(
         "--stall-timeout",
         "120",
         "--headless",
+        "--dll",
+        selected_dll,
     ]
     carrier = carrier_of(sess_dir)
-    captured_video = scene_video_resolution(wb) if rec.get("world_blob") else None
-    observed_video = None if captured_video else process_video_resolution(sess_dir)
-    carrier["video"] = captured_video or observed_video or carrier["video"]
-    gp_extra, gp_note, gp_src = gameplay_net_extra(
-        _session_json(sess_dir), net_extra, carrier=carrier
-    )
-    print("  gameplay: %s from %s" % (gp_extra or "(none)", gp_src))
+    captured_video = scene_video_resolution(wb) if wb is not None else None
+    carrier["video"] = captured_video or process_video_resolution(sess_dir) or carrier["video"]
+    gp_extra, gp_note, gp_src = gameplay_net_extra(session, net_extra, carrier=carrier)
     if gp_note:
         print("  WARNING: " + gp_note)
-    caps_extra, caps_note, caps_src = gameplay_net_extra(session, carrier=carrier, section="caps")
-    print("  capacity policy: %s from %s" % (caps_extra or "(none)", caps_src))
+    print("  gameplay: " + gp_src)
+    caps_extra, caps_note, _ = gameplay_net_extra(session, carrier=carrier, section="caps")
     if caps_note and caps_note != gp_note:
         print("  WARNING: " + caps_note)
+    fragments = []
     if caps_extra:
-        caps_path = os.path.join(tmpd, "report_caps.ini")
-        with open(caps_path, "w", encoding="ascii", newline="\n") as fh:
-            fh.write("[caps]\n" + "\n".join("%s=%s" % pair for pair in _pairs(caps_extra)) + "\n")
-        argv += ["--extra-ini", caps_path]
-    net_extra = merge_net_extra(net_extra, gp_extra)
-    if int(flags.get("replay_session_mode", -1)) == 3:
-        # The outer SP frame is only a vehicle. Its default20ms pin must not overwrite
-        # the recorded MP body's quantum (e.g.10ms, which otherwise cannot fund step2).
-        quantum = session.get("sim_step_ms")
-        if not isinstance(quantum, int) or isinstance(quantum, bool) or not 5 <= quantum <= 200:
-            raise Refusal(
-                "multiplayer replay needs a recorded sim_step_ms supported by the SP carrier (5..200)"
+        caps_path = os.path.join(workdir, "report_caps.ini")
+        with open(caps_path, "w", encoding="ascii", newline="\n") as stream:
+            stream.write(
+                "[caps]\n" + "\n".join("%s=%s" % pair for pair in _pairs(caps_extra)) + "\n"
             )
-        net_extra = merge_net_extra("sp_sim_step_ms=%d" % quantum, net_extra)
-    if net_extra:
-        argv += ["--net-extra", net_extra]
-    # the report's own [video] resolution (a 1280x960 scene crashes a 640x480 lane); the caller's
-    # --extra-ini fragments come AFTER it, so an explicit [video] there still wins
-    vid = video_fragment(carrier.get("video"), tmpd)
-    if vid:
-        print("  video: recorded resolution=%s" % carrier["video"])
-        argv += ["--extra-ini", vid]
-    for frag in extra_ini:
-        argv += ["--extra-ini", frag]
-    if dll:
-        argv += ["--dll", os.path.abspath(dll)]
-    before = (
-        set(
-            _n
-            for _n in os.listdir(os.path.join(lane, "logs"))
-            if os.path.isdir(os.path.join(os.path.join(lane, "logs"), _n))
+        fragments.append(caps_path)
+    effective_net = replay_contract.net_plan(session, body_mode, gp_extra, net_extra)
+    if effective_net:
+        argv += ["--net-extra", effective_net]
+    video = video_fragment(carrier.get("video"), workdir)
+    if video:
+        fragments.append(video)
+    fragments.extend(extra_ini)
+    for fragment in fragments:
+        argv += ["--extra-ini", fragment]
+    effective = {
+        "net": replay_contract.pairs(effective_net),
+        "harness": {k: str(v) for k, v in flags.items()},
+    }
+    effective["net"]["port"] = str(ident["port"])
+    effective["harness"]["enable"] = "1"
+    for fragment in fragments:
+        text = _read_text(fragment)
+        ui_test._refuse_net_fragment(text, fragment, "--extra-ini")
+        for section, values in parse_ini_text(text).items():
+            if section != "harness":
+                effective.setdefault(section, {}).update(values)
+    stock_exe = os.path.join(make_lane.machine.POLYGON, "mh.exe")
+    with open(stock_exe, "rb") as stream:
+        if hashlib.md5(stream.read()).hexdigest() != "b3b389e8eb228638de8dbbc5c228118b":
+            raise Refusal("replay requires the canonical English retail executable")
+    staged["mh.focus.exe"] = stock_exe
+    receipt_path = os.path.join(workdir, "admission_receipt.json")
+    manifest = replay_contract.admission_manifest(
+        lane,
+        staged,
+        ident=ident,
+        effective=effective,
+        receipt=receipt_path,
+        forbidden_roots=[make_lane.machine.POLYGON],
+    )
+    manifest["capture"] = ["setup.dat", "mh_net.ini", make_lane.IDENTITY]
+    admission_path = os.path.join(workdir, "admission.json")
+    replay_contract.write_json(admission_path, manifest)
+    argv += ["--admission", admission_path]
+    child_output = os.path.join(workdir, "ui_test.stdout.txt")
+    replay_contract.write_json(
+        os.path.join(workdir, "invocation.json"), {"argv": argv, "lane": lane}
+    )
+    print("  UI output: " + child_output, flush=True)
+    started = time.monotonic()
+    with open(child_output, "x", encoding="utf-8") as output:
+        child = subprocess.run(
+            argv, cwd=REPO, env=tmp_runs.child_env(), stdout=output, stderr=subprocess.STDOUT
         )
-        if os.path.isdir(os.path.join(lane, "logs"))
-        else set()
+    elapsed = time.monotonic() - started
+    logs = os.path.join(lane, "logs")
+    archived = os.path.join(workdir, "logs")
+    if os.path.isdir(logs):
+        shutil.copytree(logs, archived)
+        tmp_runs.register(archived, role="evidence")
+    candidates = sorted(
+        path
+        for path in glob.glob(os.path.join(archived, "*"))
+        if os.path.isfile(os.path.join(path, "mh_harness.log"))
     )
-    print(
-        "  replay lane %s (configuration (%d)), map %r row %d, %d steps"
-        % (lane, config, rec.get("map"), row, steps)
-    )
-    print("  $ " + " ".join(argv[1:]))
-    subprocess.run(argv, cwd=REPO)
-    after = set(
-        _n
-        for _n in os.listdir(os.path.join(lane, "logs"))
-        if os.path.isdir(os.path.join(os.path.join(lane, "logs"), _n))
-    )
-    new = sorted(
-        d for d in after - before if os.path.isfile(os.path.join(lane, "logs", d, "mh_harness.log"))
-    )
-    if not new:
-        raise Refusal("the replay left no run folder carrying an mh_harness.log")
-    run = os.path.join(lane, "logs", new[-1])
+    if len(candidates) != 1:
+        raise Refusal("expected exactly one private replay process log")
+    run = candidates[0]
     refusal = ui_test.harness_bind_refusal(run)
     if refusal:
         raise Refusal(refusal)
-    with open(os.path.join(run, "mh_net.log"), encoding="utf-8", errors="replace") as fh:
-        module_log = fh.read()
-    if "[modules] mh_harness: BOUND" not in module_log:
-        raise Refusal("replay has no successful mh_harness bind receipt")
-    with open(os.path.join(run, "mh_harness.log"), encoding="utf-8", errors="replace") as fh:
-        harness_log = fh.read()
-    if "mh replay harness armed:" not in harness_log:
-        raise Refusal("replay has no armed harness banner")
-    if rec.get("world_blob") and not re.search(
-        r"\[world_in\] (?:libmh_import_world|mh::desync::import_scene)\(\d+ bytes\) rc=0(?:\s|$)",
-        harness_log,
-    ):
-        raise Refusal("replay has no successful recorded-scene import receipt")
+    if not os.path.isfile(receipt_path):
+        raise Refusal("missing actual pre-spawn admission receipt")
+    with open(receipt_path, encoding="utf-8") as stream:
+        receipt = json.load(stream)
+    if receipt.get("manifest_sha256") != replay_contract.digest(admission_path):
+        raise Refusal("pre-spawn admission receipt is for another request")
+    if child.returncode:
+        statuses = [
+            line.strip()
+            for line in _read_text(child_output).splitlines()
+            if line.startswith("[host] harness")
+        ]
+        status = statuses[-1] if statuses else "no completion status"
+        raise Refusal(
+            "UI replay exited %d: %s; details: %s" % (child.returncode, status, child_output)
+        )
+    why = replay_contract.runtime_refusal(
+        _read_text(os.path.join(run, "mh_net.log")),
+        _read_text(os.path.join(run, "mh_harness.log")),
+        config,
+        wb is not None,
+    )
+    if why:
+        raise Refusal(why)
+    replay_contract.write_json(
+        os.path.join(run, "replay_launch.json"),
+        {
+            "child_returncode": child.returncode,
+            "child_elapsed_s": elapsed,
+            "admission": receipt,
+        },
+    )
     return run
 
 
@@ -1912,13 +1969,17 @@ def _session_of_run(run):
     return None
 
 
-def main(argv=None):
+def _main(argv, workdir, result_sink):
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("dir", nargs="?", help="a match (session) folder, or a process folder")
     ap.add_argument("--config", default="auto", choices=("auto", "1", "2"))
-    ap.add_argument("--steps", type=int, default=0, help="replay only the first N match steps")
+    ap.add_argument(
+        "--steps",
+        type=int,
+        default=0,
+        help="explicit PREFIX length; default covers every captured step",
+    )
     ap.add_argument("--compare", help="compare against an existing replay run folder; do not run")
-    ap.add_argument("--min-steps", type=int, default=50)
     ap.add_argument("--timeout", type=int, default=3600)
     ap.add_argument(
         "--seat",
@@ -1929,9 +1990,9 @@ def main(argv=None):
     ap.add_argument(
         "--session-mode",
         default="auto",
-        help="the SESSION_MODE the sim body runs in (harness replay_session_mode): auto = 2 for a "
-        "solo recording (session.json role=solo), 3 for a lockstep match (lockstep_step_ms), else "
-        "leave the replay's own; -1 = leave",
+        help="native strategic body: auto reads current session.json mode before legacy process "
+        "role/link metadata; 1=campaign, 2=skirmish/tutorial, 3=multiplayer. "
+        "An unsupported or unidentified body requires an explicit supported selector.",
     )
     ap.add_argument(
         "--extra", action="append", default=[], help="an extra [harness] key=value (repeatable)"
@@ -2004,16 +2065,22 @@ def main(argv=None):
         help="replay with THIS mh.dll and the satellites beside it instead of the Release build: a field "
         "report's scene dump imports only into the build that recorded it (point at the report's own package)",
     )
+    ap.add_argument("--harness-dll", default="", help="explicit compatible diagnostic harness")
+    ap.add_argument("--result", default="", help="structured replay result destination")
     ap.add_argument(
         "--raw-fixups",
         action="store_true",
         help="import the scene dump's fixup trailer AS RECORDED (the negative arm). "
-        "Default: remove all fixups in pointer-free FX/Anim arrays and ambiguous "
-        "entries inside SAVE/HASH-owned regions. Raw old scenes containing "
+        "Default: remove fixups only in shared pointer-free scalar holders. "
+        "Raw old scenes containing "
         "pointer-free-array fixups are refused by the importer.",
     )
     ap.add_argument("--selftest", action="store_true")
     a = ap.parse_args(argv)
+    result_sink["_out"] = a.result
+    explicit_segment = a.segment >= 0
+    if a.steps < 0 or a.timeout < 1:
+        ap.error("--steps must be nonnegative and --timeout positive")
     global RAW_FIXUPS
     RAW_FIXUPS = a.raw_fixups
     if a.selftest:
@@ -2021,7 +2088,8 @@ def main(argv=None):
     if not a.dir:
         ap.error("a recording folder is required")
     try:
-        a.dir, a_note = locate_recording(a.dir, a.session)
+        source_work = replay_contract.child_dir(workdir, "source")
+        a.dir, a_note = locate_recording(a.dir, a.session, workdir=source_work)
         if a_note:
             print(a_note)
         if not a.shipped and a.segment < 0 and is_shipped_only(a.dir):
@@ -2030,10 +2098,13 @@ def main(argv=None):
             )
         if a.shipped and a.segment < 0 and _ship_file(a.dir, SHIP["segments"]):
             a.segment = 0  # a report replays from its start with no further argument
-        rec = resolve(a.dir, shipped=a.shipped or a.segment >= 0)
+        rec = resolve(a.dir, shipped=a.shipped or a.segment >= 0, workdir=source_work)
+        original_source_steps = clock_steps(rec["files"]["clock"])
+        if any(not 1 <= step <= original_source_steps for step in rec.get("ref_steps", {})):
+            raise Refusal("recorded checkpoint is outside the original captured clock extent")
         if a.segment >= 0:
             rec = slice_segment(
-                rec, a.segment, os.path.join(REPO, "tmp", "replay_match", "segment_%d" % a.segment)
+                rec, a.segment, replay_contract.child_dir(workdir, "segment_%d" % a.segment)
             )
             scene, note = segment_scene(rec, a.save, a.carrier_save, a.force_save)
             rec = dict(rec, scene_save=scene, scene_note=note)
@@ -2047,7 +2118,7 @@ def main(argv=None):
             sl = slice_from_step(
                 rec,
                 a.from_keyframe,
-                os.path.join(REPO, "tmp", "replay_match", "from_%d" % a.from_keyframe),
+                replay_contract.child_dir(workdir, "from_%d" % a.from_keyframe),
             )
         except Refusal as e:
             print("replay_match_segment: REFUSED -- %s" % e)
@@ -2059,15 +2130,20 @@ def main(argv=None):
         ref_steps, ref_regs = parse_stream(rec["ref"], rec["base"])
     ref_steps = {s: v for s, v in ref_steps.items() if s >= 1}
     n_clock = clock_steps(rec["files"]["clock"])
-    if rec["kind"] == "shipped":
-        # checkpoints are sparse: replay every recorded step, judge at the checkpoints inside it
-        last = n_clock
-        if rec.get("segment_len"):
-            last = min(last, rec["segment_len"])
-        if not ref_steps:
-            print("  note: no mh_rec_hash.txt checkpoints -- the replay runs but cannot be judged")
-    else:
-        last = min(max(ref_steps) if ref_steps else 0, n_clock)
+    try:
+        order_stream.load(rec["files"]["orders"], first_step=1, steps=n_clock)
+    except order_stream.Error as exc:
+        raise Refusal(str(exc)) from exc
+    source_steps = min(n_clock, rec.get("segment_len") or n_clock)
+    if not explicit_segment and rec.get("segment_len") and not a.steps and a.from_keyframe <= 1:
+        raise Refusal(
+            "full recording crosses replacement segments; select --segment explicitly for a diagnostic prefix"
+        )
+    if a.steps > source_steps:
+        raise Refusal("requested prefix exceeds the captured interval")
+    if rec["kind"] != "shipped" and set(ref_steps) != set(range(1, source_steps + 1)):
+        raise Refusal("recording does not contain its complete expected per-step reference")
+    last = source_steps
     if a.steps:
         last = min(last, a.steps)
     config = (rec["config"] or 1) if a.config == "auto" else int(a.config)
@@ -2087,14 +2163,19 @@ def main(argv=None):
                 else " (recorded in (%s): --config overrides)" % (rec["config"] or "?"),
             )
         )
-    seat = (
-        (rec.get("slot") if rec.get("slot") is not None else -1)
-        if a.seat == "auto"
-        else int(a.seat)
-    )
-    smode = auto_session_mode(rec) if a.session_mode == "auto" else int(a.session_mode)
-    if rec.get("scene_save") and a.session_mode == "auto":
-        smode = -1  # a loaded save runs in its own SESSION_MODE (the campaign's 1)
+    try:
+        seat = (
+            (rec.get("slot") if rec.get("slot") is not None else -1)
+            if a.seat == "auto"
+            else int(a.seat)
+        )
+        smode = auto_session_mode(rec) if a.session_mode == "auto" else int(a.session_mode)
+    except (ValueError, TypeError) as exc:
+        raise Refusal("invalid seat/session-mode selector") from exc
+    if type(seat) is not int or not -1 <= seat <= 7:
+        raise Refusal("recorded/selected seat must be an integer in -1..7")
+    if type(smode) is not int or not -1 <= smode <= 3:
+        raise Refusal("recorded/selected session mode must be in -1..3")
     print(
         "recording: %s (%s), base=%d, %d hashed step(s), %d clock step(s), %d order record(s), "
         "map=%r, recorded in configuration (%s)"
@@ -2117,7 +2198,7 @@ def main(argv=None):
     other = None
     if a.against:
         try:
-            other = resolve(a.against)
+            other = resolve(a.against, workdir=replay_contract.child_dir(workdir, "against"))
         except Refusal as e:
             print("replay_match_segment: REFUSED -- --against: %s" % e)
             return 2
@@ -2141,6 +2222,8 @@ def main(argv=None):
             session_mode=smode,
             extra_ini=a.extra_ini,
             dll=a.dll,
+            harness_dll=a.harness_dll,
+            workdir=replay_contract.child_dir(workdir, "launch"),
         )
     except Refusal as e:
         print("replay_match_segment: REFUSED -- %s" % e)
@@ -2149,10 +2232,6 @@ def main(argv=None):
     bad = kind_refusal(judged["hash_kind"], rep_text, "--against" if other else "the recording")
     if bad:
         print("replay_match_segment: REFUSED -- %s" % bad)
-        return 2
-    bad = order_stream.receipt_refusal(rep_text, last)
-    if bad:
-        print("replay_match_segment: REFUSED -- " + bad)
         return 2
     rep_steps, rep_regs = parse_stream(rep_text)
     if other:
@@ -2166,10 +2245,33 @@ def main(argv=None):
     ref_steps = {s: v for s, v in ref_steps.items() if s <= last}
     names, excluded = excluded_columns()
     res = compare(ref_steps, ref_regs, rep_steps, rep_regs, names, excluded)
-    # a shipped recording is judged at EVERY checkpoint the replay reached (at least one)
-    judged_rec = other or rec
-    need = max(1, len(ref_steps)) if judged_rec["kind"] == "shipped" else min(a.min_steps, last)
-    ok, text = verdict_text(judged_rec, res, need)
+    launch_path = os.path.join(run, "replay_launch.json")
+    if not os.path.isfile(launch_path):
+        raise Refusal("replay lacks its actual deployment/child completion receipt")
+    with open(launch_path, encoding="utf-8") as stream:
+        launch = json.load(stream)
+    result = replay_contract.assess(
+        rep_text,
+        rec["files"]["clock"],
+        ref_steps,
+        last,
+        original_source_steps,
+        child_returncode=launch["child_returncode"],
+        admission=launch["admission"],
+        full_scope=not (
+            a.steps or a.against or a.from_keyframe > 1 or a.segment > 0 or rec.get("segment_len")
+        ),
+    )
+    result["run"] = run
+    result["child_elapsed_s"] = launch["child_elapsed_s"]
+    result["recording_inputs"] = {
+        key: {"path": path, "sha256": replay_contract.digest(path)}
+        for key, path in rec["files"].items()
+        if key in LANE_NAME
+    }
+    result_sink.update(result)
+    ok = result["verdict"] in ("IDENTICAL", "PREFIX_IDENTICAL")
+    text = result["verdict"] + ": " + "; ".join(result["reasons"])
     print("  replay run: %s (seat %s, body session mode %s)" % (run, seat, smode))
     print(
         "  %s (recorded steps 1..%d, replayed %d; hash %s)"
@@ -2242,7 +2344,10 @@ def selftest():
     r1, rr1 = parse_stream(ref, 100)
     r2, rr2 = parse_stream(rep)
     res = compare(r1, rr1, r2, rr2, names, {2})
-    check("identical streams (rebased by step_base) -> IDENTICAL", verdict_text({}, res, 50)[0])
+    check(
+        "identical streams retain the rebased common extent",
+        res["common"] == 60 and res["first"] is None,
+    )
     bad = list(ok_regs)
     bad[1] = "F" * 16
     rep2 = "".join(
@@ -2253,7 +2358,7 @@ def selftest():
     res = compare(r1, rr1, r3, rr3, names, {2})
     check(
         "a state mismatch names the first step and the region",
-        res["first"] == 40 and res["regions"] == ["b"] and not verdict_text({}, res, 50)[0],
+        res["first"] == 40 and res["regions"] == ["b"],
     )
     ex = list(ok_regs)
     ex[2] = "E" * 16
@@ -2270,8 +2375,8 @@ def selftest():
     short = "".join(_line(s, clk(s), st(s)) for s in range(1, 11))
     r6, rr6 = parse_stream(short)
     check(
-        "too few common steps is REFUSED, not IDENTICAL",
-        not verdict_text({}, compare(r1, rr1, r6, rr6), 50)[0],
+        "diagnostic comparison reports its actual common extent",
+        compare(r1, rr1, r6, rr6)["common"] == 10,
     )
 
     # the shipped recording's checkpoints (mh_rec_hash.txt): state only, sparse, first bad named
@@ -2287,17 +2392,15 @@ def selftest():
         and sorted(hs) == [1, 20, 40, 60]
         and hs[20] == (None, None, st(20)),
     )
-    ship = {"kind": "shipped"}
     res = compare(hs, {}, r2, rr2)
     check(
-        "checkpoints vs a matching replay -> IDENTICAL (clock not compared)",
-        res["common"] == 4 and verdict_text(ship, res, 4)[0],
+        "sparse checkpoints compare only their recorded state",
+        res["common"] == 4 and res["first"] is None,
     )
     res = compare(hs, {}, r3, rr3)
-    ok_s, txt_s = verdict_text(ship, res, 4)
     check(
         "a diverging replay names the first bad checkpoint and the last good one",
-        not ok_s and res["first"] == 40 and res["last_ok"] == 20 and "21..40" in txt_s,
+        res["first"] == 40 and res["last_ok"] == 20,
     )
 
     # resolve(): a segment, an incomplete segment, and the two process-recording shapes
@@ -3082,9 +3185,8 @@ def selftest():
         )
         ex, _, _ = gameplay_net_extra({}, "move_reverse_now=0", tk, car, rw)
         check(
-            "gameplay: --net-extra overrides the recorded/ini value (one pair per key)",
-            "move_reverse_now" not in ex
-            and merge_net_extra("move_reverse_now=0", ex).count("move_reverse_now") == 1,
+            "gameplay recovery does not duplicate an explicit caller override",
+            "move_reverse_now" not in ex,
         )
         vf = video_fragment(car["video"], tmp2)
         check(
@@ -3146,51 +3248,62 @@ def selftest():
     check(
         "MHOR v2 payload framing, explicit empties and segment cuts", order_stream.selftest() == 0
     )
-    # clean_scene_fixups (TL-REPORT-REPLAY-FIDELITY): a synthetic 3-block blob, block 0 SAVE-owned, 1 VIEW-owned, 2 HASH-owned
-    blocks3 = [("RID_A", 8, "a"), ("RID_B", 8, "b"), ("RID_C", 8, "c")]
-    flags3 = {"a": {"MF_SAVE"}, "b": {"MF_VIEW"}, "c": {"MF_HASH", "MF_VIEW"}}
+    blocks3 = [
+        ("RID_WINDOWWIDTH", 8, "a"),
+        ("RID_WINDOWHEIGHT", 8, "b"),
+        ("RID_PLAYERSIDE", 8, "c"),
+    ]
+    ids = _scene_region_ids()
 
-    def mk_blob(entries, nav=b"NAV!", own_module=False, policy=None, payloads=None):
+    def mk_blob(
+        entries, nav=b"NAV!", own_module=False, policy=None, payloads=None, descriptors=None
+    ):
+        descriptors = descriptors if descriptors is not None else blocks3
         hdr = bytearray(96)
         hdr[:8] = b"MHWRLD\x00\x01"
         if payloads is None:
             payloads = [bytes(8), bytes(8), policy if policy is not None else bytes(8)]
-        body = b"".join(struct.pack("<II", i, len(p)) + p for i, p in enumerate(payloads))
+        body = b"".join(
+            struct.pack("<II", ids[rid], len(p)) + p
+            for (rid, _, _), p in zip(descriptors, payloads)
+        )
         nav_off = 96 + len(body)
-        mods = bytes(36) + struct.pack("<I", int(own_module))
-        ents = b"".join(struct.pack("<HBBIII", b, k, 0, off, 0, 0) for b, k, off in entries)
+        mods = b"mh.dll\0".ljust(28, b"\0") + struct.pack("<III", 1, 0x10000, int(own_module))
+        # REGION points into a carried, non-native block; REBASE has an in-image RVA.
+        ents = b"".join(
+            struct.pack("<HBBIII", b, k, 0, off, ids[descriptors[0][0]] if k == 1 else 0, 0)
+            for b, k, off in entries
+        )
         h = 2166136261
         for c in mods + ents:
             h = ((h ^ c) * 16777619) & 0xFFFFFFFF
         trailer = (
             struct.pack("<IHHIIIIII", 0x5846484D, 1, 1, len(entries), h, 0, 0, 0, 0) + mods + ents
         )
+        struct.pack_into(
+            "<IIII", hdr, 8, 2, _scene_schema(descriptors, ids), len(descriptors), len(body)
+        )
         struct.pack_into("<III", hdr, 84, nav_off, len(nav), len(trailer))
         return bytes(hdr) + body + nav + trailer
 
     blob3 = mk_blob([(0, 3, 0), (0, 3, 4), (1, 3, 0), (2, 2, 4)])
-    out3, dropped3, kept3 = clean_scene_fixups(blob3, flags3, blocks3)
-    check(
-        "clean_scene_fixups: ambiguous SAVE/HASH pointers are dropped, VIEW kept",
-        (dropped3, kept3) == (3, 1),
-    )
+    out3, dropped3, kept3 = clean_scene_fixups(blob3, blocks=blocks3)
+    check("clean_scene_fixups: unknown SAVE/HASH pointers survive", (dropped3, kept3) == (0, 4))
     t3 = struct.unpack_from("<III", out3, 84)
     tr = out3[t3[0] + t3[1] :]
     chk = 2166136261
     for c in tr[32:]:
         chk = ((chk ^ c) * 16777619) & 0xFFFFFFFF
     check(
-        "clean_scene_fixups: count, header length and FNV checksum are rewritten consistently",
-        struct.unpack_from("<I", tr, 8)[0] == 1
-        and t3[2] == len(tr) == 32 + 40 + 16
+        "clean_scene_fixups: count, header length and FNV checksum remain consistent",
+        struct.unpack_from("<I", tr, 8)[0] == 4
+        and t3[2] == len(tr) == 32 + 40 + 4 * 16
         and struct.unpack_from("<I", tr, 12)[0] == chk,
     )
-    # A scene's raised roster/order records live AFTER MHFX, not inside its checksum.
-    # Keep that extension even when the cleaner has no entries to remove.
     overflow_tail = b"MHOV" + bytes(range(1, 60))
     for entries in ([(1, 1, 0)], [(0, 3, 0), (1, 1, 0)]):
         original = mk_blob(entries) + overflow_tail
-        cleaned, dropped, kept = clean_scene_fixups(original, flags3, blocks3)
+        cleaned, dropped, kept = clean_scene_fixups(original, blocks=blocks3)
         nav_off, nav_len, fix_len = struct.unpack_from("<III", cleaned, 84)
         fix_off = nav_off + nav_len
         fix = cleaned[fix_off : fix_off + fix_len]
@@ -3198,40 +3311,47 @@ def selftest():
         for value in fix[32:]:
             checksum = ((checksum ^ value) * 16777619) & 0xFFFFFFFF
         check(
-            "clean_scene_fixups: raised records survive unchanged after the rebuilt trailer",
-            dropped == len(entries) - 1
-            and kept == 1
+            "clean_scene_fixups: raised records survive unchanged after trailer validation",
+            dropped == 0
+            and kept == len(entries)
             and cleaned[96:fix_off] == original[96:fix_off]
             and cleaned[fix_off + fix_len :] == overflow_tail
             and struct.unpack_from("<I", fix, 12)[0] == checksum,
         )
+    try:
+        clean_scene_fixups(blob3, blocks=blocks3[:2])
+        schema_refused = False
+    except Refusal:
+        schema_refused = True
     check(
-        "clean_scene_fixups: a blob it does not recognise comes back untouched",
-        clean_scene_fixups(blob3[:50], flags3, blocks3) == (blob3[:50], 0, 0)
-        and clean_scene_fixups(blob3, flags3, blocks3[:2]) == (blob3, 0, 0),
+        "clean_scene_fixups: non-scene bytes untouched and wrong schema refused",
+        clean_scene_fixups(b"not a scene", blocks=blocks3) == (b"not a scene", 0, 0)
+        and schema_refused,
     )
-    # Real policy framing is larger than the generated descriptor minimum. Its
-    # trailing fixups must still be parsed, retaining actual region/own-image pointers.
     from mp_analyze import STORAGE_POLICY_MAGIC, STORAGE_POLICY_SCHEMA
 
     policy = struct.pack(
         "<8I", STORAGE_POLICY_MAGIC, STORAGE_POLICY_SCHEMA, 8, 500, 500, 128, 128, 128032
     ) + bytes(128000)
     policy_blocks = blocks3[:2] + [("RID_STORAGE_POLICY", 32, "c")]
-    policy_blob = mk_blob([(0, 1, 0), (2, 2, 32)], own_module=True, policy=policy)
+    # Native blocks cannot be fixup holders. Both real pointers are in ordinary blocks.
+    policy_blob = mk_blob(
+        [(0, 1, 0), (1, 2, 4)], own_module=True, policy=policy, descriptors=policy_blocks
+    )
     check(
-        "clean_scene_fixups: native policy extent retains valid sim pointers byte-for-byte",
-        clean_scene_fixups(policy_blob, flags3, policy_blocks) == (policy_blob, 0, 2),
+        "clean_scene_fixups: native policy extent retains valid pointers byte-for-byte",
+        clean_scene_fixups(policy_blob, blocks=policy_blocks) == (policy_blob, 0, 2),
     )
     bad_policy = bytearray(policy)
     struct.pack_into("<I", bad_policy, 28, 32)
     try:
-        clean_scene_fixups(mk_blob([], policy=bad_policy), flags3, policy_blocks)
+        clean_scene_fixups(
+            mk_blob([], policy=bad_policy, descriptors=policy_blocks), blocks=policy_blocks
+        )
         malformed_policy_refused = False
     except Refusal:
         malformed_policy_refused = True
     check("clean_scene_fixups: malformed native policy framing refuses", malformed_policy_refused)
-    # An actual dynamically framed QORD block must not bypass scalar fixup cleanup.
     tasks = bytearray(17376)
     struct.pack_into("<10I", tasks, 0, 0x31524F51, 1, 2, 5, 8, 8, 9, 4, 7, len(tasks))
     struct.pack_into("<I", tasks, 72, 3)
@@ -3256,17 +3376,18 @@ def selftest():
             (1, 1, 8),
             (1, 2, 8),
             (1, 3, 8),
-            (2, 1, 96),
-            (2, 2, 100),
+            (3, 1, 0),
+            (4, 2, 0),
         ],
         own_module=True,
         payloads=scalar_payloads,
+        descriptors=scalar_blocks,
     )
-    scalar_clean, dropped, kept = clean_scene_fixups(scalar_blob, {}, scalar_blocks)
+    scalar_clean, dropped, kept = clean_scene_fixups(scalar_blob, blocks=scalar_blocks)
     scalar_nav = struct.unpack_from("<I", scalar_blob, 84)[0]
     clean_nav = struct.unpack_from("<I", scalar_clean, 84)[0]
     check(
-        "clean_scene_fixups: all FX/Anim kinds removed after dynamic QORD framing; genuine other pointers kept",
+        "clean_scene_fixups: FX/Anim kinds removed with dynamic QORD; genuine pointers kept",
         (dropped, kept) == (6, 2) and scalar_blob[96:scalar_nav] == scalar_clean[96:clean_nav],
     )
     captured_size = scene_video_resolution(scalar_clean, scalar_blocks)
@@ -3281,7 +3402,10 @@ def selftest():
     struct.pack_into("<I", malformed_tasks, 36, 96)
     try:
         clean_scene_fixups(
-            mk_blob([], payloads=[fx, anim, malformed_tasks] + frame_payloads), {}, scalar_blocks
+            mk_blob(
+                [], payloads=[fx, anim, malformed_tasks] + frame_payloads, descriptors=scalar_blocks
+            ),
+            blocks=scalar_blocks,
         )
         malformed_tasks_refused = False
     except Refusal:
@@ -3289,6 +3413,30 @@ def selftest():
     check("clean_scene_fixups: malformed dynamic QORD framing refuses", malformed_tasks_refused)
     print("replay_match_segment selftest: %s" % ("PASS" if not fails else "FAIL (%d)" % len(fails)))
     return 1 if fails else 0
+
+
+def main(argv=None):
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if "--help" in argv or "-h" in argv:
+        return _main(argv, None, {})
+    with tmp_runs.Run("replay-match", adjudicator=True) as owner:
+        root = str(owner.path / "scratch")
+        result = {"schema": "replay-result-v1", "verdict": "INCOMPLETE", "reasons": []}
+        try:
+            code = _main(argv, root, result)
+        except Refusal as exc:
+            print("replay_match_segment: REFUSED -- " + str(exc))
+            code = 2
+            result.update(verdict="REFUSED", reasons=[str(exc)])
+        if "--selftest" not in argv:
+            destination = result.pop("_out", "") or os.path.join(root, "result.json")
+            if code == 2 and result["verdict"] == "INCOMPLETE":
+                result.update(verdict="REFUSED", reasons=["request refused; see runner output"])
+            replay_contract.write_json(destination, result)
+            owner.register(destination, role="evidence")
+            print("  structured result: " + destination)
+        owner.finish("PASS" if code == 0 else result["verdict"])
+        return code
 
 
 if __name__ == "__main__":

@@ -54,12 +54,124 @@ import tmp_runs
 import tool_paths
 import win_job  # TL-SUITE-TEARDOWN: kill-on-close job assignment, shared with desktop.py/test_ui.py
 from PIL import Image
+from replay_contract import Refusal as AdmissionRefusal
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DLL = os.path.join(REPO, "src", "mh_dll", "Release", "mh.dll")
 # --dll overrides it for ONE run (tools/coverage.py needs the unoptimised build). A module-level
 # constant read at every launch site is exactly what made the Release binary un-overridable.
 DLL_OVERRIDE = ""
+ADMISSION_MANIFEST = ""
+_ADMISSION_PINS = {}
+
+
+class _AdmittedLaunch:
+    """An opt-in private-lane input pin spanning spawn through confirmed exit."""
+
+    def __init__(self, host_dir):
+        self.host_dir = host_dir
+        self.guard = None
+        self.pid = None
+
+    def __enter__(self):
+        if ADMISSION_MANIFEST:
+            import replay_contract
+
+            try:
+                self.guard = replay_contract.Admission(
+                    self.host_dir,
+                    ADMISSION_MANIFEST,
+                    read_identity=make_lane.read_identity,
+                    ini_effective=ini_effective,
+                    forbidden_roots=(machine.POLYGON,),
+                )
+            except OSError as exc:
+                raise AdmissionRefusal("cannot pin actual private-lane inputs") from exc
+        return self
+
+    def attach(self, pid):
+        if self.guard is not None and not pid:
+            raise AdmissionRefusal("admitted launch produced no owned native PID")
+        self.pid = pid
+
+    def confirm_boot(self):
+        if self.guard is None:
+            return
+        import json
+        import subprocess
+
+        handle = _EXIT_HANDLE.get(self.pid)
+        if not handle or win_job.process_still_running(self.pid, handle=handle) is not True:
+            raise AdmissionRefusal("native module census has no live retained process handle")
+
+        # The game is x86. A same-bitness query must return real paths or refuse;
+        # an empty/cross-bitness module list is not proof that libmh is absent.
+        shell = os.path.join(
+            os.environ["WINDIR"], "SysWOW64", "WindowsPowerShell", "v1.0", "powershell.exe"
+        )
+        script = (
+            "$ErrorActionPreference='Stop'; "
+            "if ($env:PROCESSOR_ARCHITECTURE -ne 'x86') { throw 'module census needs x86 PowerShell' }; "
+            "(Get-Process -Id %d -Module -ErrorAction Stop | Select-Object -ExpandProperty FileName) "
+            "| ConvertTo-Json -Compress" % self.pid
+        )
+        try:
+            result = subprocess.run(
+                [shell, "-NoProfile", "-NonInteractive", "-Command", script],
+                capture_output=True,
+                text=True,
+                errors="replace",
+                timeout=15,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise AdmissionRefusal("native module inventory query failed") from exc
+        if win_job.process_still_running(self.pid, handle=handle) is not True:
+            raise AdmissionRefusal("native process exited/raced during module inventory")
+        if result.returncode:
+            raise AdmissionRefusal("native module inventory failed: " + result.stderr.strip())
+        try:
+            paths = json.loads(result.stdout)
+        except ValueError as exc:
+            raise AdmissionRefusal("native module inventory returned malformed JSON") from exc
+        self.guard.receipt["native_pid"] = self.pid
+        try:
+            self.guard.verify_modules(paths)
+        except OSError as exc:
+            raise AdmissionRefusal("cannot bind observed modules to pinned destinations") from exc
+
+    def __exit__(self, *_):
+        if self.guard is not None:
+            if self.pid:
+                _ADMISSION_PINS[self.pid] = self
+            else:
+                self.guard.close()
+
+    def close(self):
+        if self.guard is not None:
+            self.guard.close()
+
+
+def strict_admission_ready(run):
+    """Check the exact owned process once, after its instrument has actually bound."""
+    if not ADMISSION_MANIFEST:
+        return True
+    pid = _RUN_PID.get(run)
+    admitted = _ADMISSION_PINS.get(pid)
+    if admitted is None:
+        raise AdmissionRefusal("strict replay has no pinned actual-process admission")
+    if admitted.guard.receipt.get("runtime_checked"):
+        return True
+    try:
+        with open(os.path.join(run, "mh_net.log"), encoding="utf-8", errors="replace") as stream:
+            bound = any("[modules] mh_harness: BOUND" in line for line in stream)
+    except FileNotFoundError:
+        return False
+    except OSError as exc:
+        raise AdmissionRefusal("cannot read actual harness binding receipt") from exc
+    if not bound:
+        return False
+    admitted.confirm_boot()
+    return True
 
 
 def g_dll():
@@ -1125,41 +1237,36 @@ def local_launch(host_dir, script_src, script_name, timeout_frames, harness_step
             # reason, not thirty seconds later as "the peer never started". ui_test.py is one process
             # per peer, so this is the peer's own verdict and nothing else is torn down.
             sys.exit(conflict)
-        pid = None
-        if is_host:
-            rig_phases.mark("exec_host")
-        if DESKTOP:
-            hold_desktop_once()
-            # --desktop: put the game on its own desktop object. Start-Process cannot do this --
-            # lpDesktop lives in STARTUPINFO and neither PowerShell nor subprocess exposes it -- so
-            # this path is a raw CreateProcessW (tools/desktop.py). The window then cannot reach the
-            # interactive desktop whatever creates or shows it, which is the point: three separate
-            # hypotheses about WHO shows it have already been wrong.
-            pid = desktop.spawn(exe, " ".join(game_args), cwd=host_dir, desktop=DESKTOP)
-        else:
-            r = mp_run.ps(
-                "(Start-Process -FilePath '%s' -ArgumentList %s -WorkingDirectory '%s' "
-                "-PassThru).Id" % (exe, ",".join("'%s'" % a for a in game_args), host_dir)
-            )
-            for tok in (getattr(r, "stdout", "") or "").split():
-                if tok.strip().isdigit():
-                    pid = int(tok.strip())
-        if pid:
-            _LOCAL_PIDS.append(pid)
-            retain_exit_handle(pid)
-            # tooling:TL-SUITE-TEARDOWN -- the SAME kill-on-close job TL-RIG6 gave the shim, now on
-            # the game peer itself: a runner killed by --jobs' per-test timeout (or anything else
-            # that tears down ui_test.py without running peer_kill) no longer orphans mh.focus.exe
-            # to pin the lane's mh.dll for the next row that shares it (share_lanes). Never fatal if
-            # it fails (no permission, etc.) -- the peer just runs unprotected by this mechanism,
-            # same as before it existed.
-            job = win_job.assign_kill_on_close(pid)
-            if job:
-                _LOCAL_JOBS.append(job)
-            _record_launch_pid(
-                host_dir, pid
-            )  # TL-RIG7 -- for the NEXT local_launch() into this lane
-        wait_past_pack_load(host_dir, before, pid=pid)
+        with _AdmittedLaunch(host_dir) as admitted:
+            pid = None
+            if is_host:
+                rig_phases.mark("exec_host")
+            if DESKTOP:
+                hold_desktop_once()
+                # --desktop: put the game on its own desktop object. Start-Process cannot do this --
+                # lpDesktop lives in STARTUPINFO and neither PowerShell nor subprocess exposes it -- so
+                # this path is a raw CreateProcessW (tools/desktop.py). The window then cannot reach the
+                # interactive desktop whatever creates or shows it, which is the point: three separate
+                # hypotheses about WHO shows it have already been wrong.
+                pid = desktop.spawn(exe, " ".join(game_args), cwd=host_dir, desktop=DESKTOP)
+            else:
+                r = mp_run.ps(
+                    "(Start-Process -FilePath '%s' -ArgumentList %s -WorkingDirectory '%s' "
+                    "-PassThru).Id" % (exe, ",".join("'%s'" % a for a in game_args), host_dir)
+                )
+                for tok in (getattr(r, "stdout", "") or "").split():
+                    if tok.strip().isdigit():
+                        pid = int(tok.strip())
+            admitted.attach(pid)
+            if pid:
+                _LOCAL_PIDS.append(pid)
+                retain_exit_handle(pid)
+                # tooling:TL-SUITE-TEARDOWN -- retain the existing native Job and PID ownership.
+                job = win_job.assign_kill_on_close(pid)
+                if job:
+                    _LOCAL_JOBS.append(job)
+                _record_launch_pid(host_dir, pid)
+            wait_past_pack_load(host_dir, before, pid=pid)
     return pid
 
 
@@ -1440,7 +1547,9 @@ def local_kill(pid=None):
     if not pids:
         return
     for p in pids:
-        win_job.process_terminate(p)
+        handle = _EXIT_HANDLE.get(p)
+        if not handle or _process_still_running(p, handle=handle) is not False:
+            win_job.process_terminate(p)
     for p in pids:
         if not win_job.wait_gone(p, timeout=5):
             win_job.process_terminate(p)
@@ -1448,6 +1557,9 @@ def local_kill(pid=None):
                 raise RuntimeError("cannot establish that local peer pid %d exited" % p)
         if p in _LOCAL_PIDS:
             _LOCAL_PIDS.remove(p)
+        admission = _ADMISSION_PINS.pop(p, None)
+        if admission is not None:
+            admission.close()
 
 
 # ---- remote (VM) client peer ----------------------------------------------------------------------
@@ -3406,6 +3518,122 @@ def harness_bind_refusal(run):
     return None
 
 
+def replay_terminal_native_refusal(run, *, final=False):
+    """Check the real retained process; an abnormal exit outranks a terminal marker."""
+    pid = _RUN_PID.get(run)
+    handle = _EXIT_HANDLE.get(int(pid)) if pid else None
+    if not handle:
+        return "HARNESS-NATIVE-STATUS-UNAVAILABLE"
+    alive = _process_still_running(pid, handle=handle)
+    code = peer_exit_code(pid)
+    if alive is False and code != 0:
+        return "PROCESS-GONE(%s)" % describe_exit(code)
+    if alive is None or code is None:
+        return "HARNESS-NATIVE-STATUS-UNAVAILABLE"
+    if code not in (0, 259):
+        return "PROCESS-GONE(%s)" % describe_exit(code)
+    if final:
+        alive, lines = peer_liveness(run)
+        if lines:
+            for line in lines:
+                print(line)
+            return "CRASHED(native evidence at terminal)"
+        if alive is None:
+            return "HARNESS-NATIVE-STATUS-UNAVAILABLE"
+        # Re-read after the crash probe: the process may have died while it ran.
+        code = peer_exit_code(pid)
+        if code not in (0, 259) or (alive is False and code != 0):
+            return "PROCESS-GONE(%s)" % describe_exit(code)
+    return None
+
+
+def harness_native_exit_status(run, steps):
+    """An exit-owned stop is pending until its retained native process really exits."""
+    pid = _RUN_PID.get(run)
+    handle = _EXIT_HANDLE.get(int(pid)) if pid else None
+    if not handle:
+        return "HARNESS-NATIVE-STATUS-UNAVAILABLE"
+    alive = _process_still_running(pid, handle=handle)
+    if alive is None:
+        return "HARNESS-NATIVE-STATUS-UNAVAILABLE"
+    if alive is False:
+        code = peer_exit_code(pid)
+        if code != 0:
+            return "PROCESS-GONE(%s)" % describe_exit(code)
+    try:
+        admitted = strict_admission_ready(run)
+    except AdmissionRefusal as exc:
+        print("  [harness admission] " + str(exc))
+        return "HARNESS-ADMISSION-REFUSED"
+    if alive:
+        return None
+    # Read only after native exit: the previous poll can race its final H/flush.
+    n, _ = peer_harness_steps(None, None, run)
+    if n != steps or not admitted:
+        return "HARNESS-NATIVE-INCOMPLETE(%s/%s steps)" % (n, steps)
+    return "HARNESS-DONE(%s steps; native exit0)" % n
+
+
+def wait_replay_terminal(args, run, deadline):
+    """Strict local replay only. A stationary N remains pending until body-return evidence."""
+    from mh_order_stream import Error, TerminalCursor
+
+    cursor = TerminalCursor(
+        os.path.join(run, "mh_harness.log"),
+        args.steps,
+        final_clock_bits=args.replay_terminal_clock,
+    )
+    last_n, last_change = 0, time.monotonic()
+    while time.monotonic() < deadline:
+        refusal = harness_bind_refusal(run)
+        if refusal:
+            print("  " + refusal)
+            return refusal.split(":", 1)[0]
+        try:
+            admitted = strict_admission_ready(run)
+        except AdmissionRefusal as exc:
+            print("  [replay admission] " + str(exc))
+            return "HARNESS-ADMISSION-REFUSED"
+        try:
+            ready = cursor.poll()
+        except (Error, OSError) as exc:
+            print("  [replay terminal] " + str(exc))
+            return "HARNESS-TERMINAL-REFUSED"
+        refusal = replay_terminal_native_refusal(run, final=ready)
+        if refusal:
+            return refusal
+        pid = _RUN_PID.get(run)
+        handle = _EXIT_HANDLE.get(int(pid)) if pid else None
+        if handle and _process_still_running(pid, handle=handle) is False:
+            code = peer_exit_code(pid)
+            if code != 0:
+                return "PROCESS-GONE(%s)" % describe_exit(code)
+            # The terminal write can follow this iteration's first poll and precede exit.
+            # Read its now-final bytes before deciding that an exit0 was incomplete.
+            try:
+                ready = cursor.poll()
+                if not ready or not admitted:
+                    return "HARNESS-TERMINAL-INCOMPLETE(process exited)"
+                cursor.require_complete()
+            except (Error, OSError) as exc:
+                print("  [replay terminal] " + str(exc))
+                return "HARNESS-TERMINAL-REFUSED"
+            refusal = replay_terminal_native_refusal(run, final=True)
+            if refusal:
+                return refusal
+            return "HARNESS-DONE(%s steps; terminal body durable; native exit0)" % cursor.last_step
+        now = time.monotonic()
+        if cursor.last_step != last_n:
+            last_n, last_change = cursor.last_step, now
+        quiet = now - last_change
+        if stall_abort(last_n, quiet, args.launch_timeout, args.stall_timeout):
+            return peer_verdict(
+                run, "STALLED(at %s steps; terminal body pending for %ds)" % (last_n, int(quiet))
+            )
+        time.sleep(1)
+    return "HARNESS-TERMINAL-INCOMPLETE(wall-clock timeout)"
+
+
 def peer_harness_steps(args, ip, run):
     """(steps_logged, done) from a peer's mh_harness.log -- read in place (local) or pulled (VM)."""
     if ip is None:
@@ -4295,6 +4523,9 @@ def main():
         help="do NOT pin setup.dat identity (use the machine's own)",
     )
     ap.add_argument("--host-dir", default=machine.POLYGON)
+    ap.add_argument(
+        "--admission", default="", help="opt-in private-lane pre-spawn identity manifest"
+    )
     ap.add_argument("--vm-user", default=machine.VM_USER)
     ap.add_argument("--ssh-key", default=machine.SSH_KEY)
     ap.add_argument("--vm-dir", default=machine.VM_DIR)
@@ -4420,6 +4651,16 @@ def main():
         "--require-harness-binding",
         action="store_true",
         help="required diagnostic replay: fail immediately on the actual instrument bind refusal",
+    )
+    ap.add_argument(
+        "--require-replay-terminal",
+        action="store_true",
+        help="local single-peer harness: require complete recorded phases/clocks and final native body return",
+    )
+    ap.add_argument(
+        "--replay-terminal-clock",
+        metavar="HEX16",
+        help="source final pre-body clock bits; required with --require-replay-terminal",
     )
     ap.add_argument(
         "--harness",
@@ -4639,6 +4880,22 @@ def main():
         "this the per-launch copy in local_launch silently undoes make_lane's own --dll.",
     )
     args = ap.parse_args()
+    global ADMISSION_MANIFEST
+    ADMISSION_MANIFEST = args.admission
+    if args.require_replay_terminal:
+        if not args.script or args.host or args.client or not args.harness or args.steps < 1:
+            ap.error(
+                "--require-replay-terminal requires a local positional script, --harness and positive --steps"
+            )
+        if not re.fullmatch(r"[0-9A-Fa-f]{16}", args.replay_terminal_clock or ""):
+            ap.error("--require-replay-terminal requires --replay-terminal-clock HEX16")
+    if ADMISSION_MANIFEST:
+        import replay_contract
+
+        if not args.script or args.host or args.client:
+            ap.error("--admission requires a local single-peer positional script")
+        manifest = replay_contract.load_admission(ADMISSION_MANIFEST)
+        replay_contract.admission_lane(args.host_dir, manifest, forbidden_roots=(machine.POLYGON,))
     if args.selftest:
         return ini_compose_selftest()
     for spec in args.omit_satellite:
@@ -4906,14 +5163,22 @@ def main():
         # mid-walk -- the exact hazard local_launch's stale-ini removal is already there to prevent.
         run = peer_launch(args, None, src, args.timeout_frames, args.steps if args.harness else 0)
         status = None
-        if args.harness and run:
-            # A HARNESS run must outlive its script. The scripts end at `end` the moment the game is
-            # entered, and the capture-suite wait below kills the process as soon as that marker
-            # appears -- so a 400-step run died four seconds in, having logged nothing. Wait on the
-            # SAME signal --determinism waits on (the logged step count) with the same stall
-            # watchdog; a third wait loop is what run_determinism's own comment warns against.
+        if args.require_replay_terminal and run:
+            status = wait_replay_terminal(args, run, deadline)
+            print("[host] harness %s" % status)
+            print("[host] script %s" % (local_script_status(run) or "(no marker)"))
+        elif args.harness and run:
+            # H at N precedes the final native body. If the composed configuration
+            # owns process exit, keep the same deadline/watchdog but await that exit.
+            try:
+                with open(os.path.join(args.host_dir, "mh_net.ini"), encoding="utf-8") as fh:
+                    harness = effective_config_dict(fh.read()).get("harness", {})
+                native_stop = int(harness.get("exit_on_stop", "0")) != 0
+            except (OSError, ValueError) as exc:
+                native_stop = False
+                status = "HARNESS-CONFIG-UNAVAILABLE(%s)" % exc
             last_n, last_change = None, time.monotonic()
-            while time.monotonic() < deadline:
+            while status is None and time.monotonic() < deadline:
                 time.sleep(1)
                 if args.require_harness_binding:
                     refusal = harness_bind_refusal(run)
@@ -4922,7 +5187,11 @@ def main():
                         status = refusal.split(":", 1)[0]
                         break
                 n, done = peer_harness_steps(args, None, run)
-                if done or n >= args.steps:
+                if native_stop:
+                    status = harness_native_exit_status(run, args.steps)
+                    if status:
+                        break
+                elif done or n >= args.steps:
                     status = "HARNESS-DONE(%s steps)" % n
                     break
                 if n != last_n:

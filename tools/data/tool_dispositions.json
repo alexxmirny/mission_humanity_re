@@ -1624,6 +1624,16 @@
       "why": "TL-CI1: the release packager -- assembles the three drop-in zips (net / net-debug / brokered-debug) plus SHA256SUMS from a built Release tree, and refuses a missing artifact, a version the binaries do not carry, or the standalone libmh.dll offered as the hosted one",
       "evidence": "invoked by tools/lint_repo.py (--selftest) and by .github/workflows/release.yml"
     },
+    "replay_contract.py": {
+      "class": "keep",
+      "why": "shared recorded-replay admission, identity, clock and completion contracts",
+      "evidence": "imported by replay_match_segment.py and check_report_replay.py"
+    },
+    "replay_contract_test.py": {
+      "class": "keep",
+      "why": "FULL-only consumer coverage of recorded replay admission, clocks and refusal paths",
+      "evidence": "invoked by tools/run_gate.py in the replay_contract unit"
+    },
     "replay_libref.py": {
       "class": "keep",
       "why": "the libref replay driver (a gate unit)",
@@ -1633,6 +1643,11 @@
       "class": "keep",
       "why": "mp:SES7b: replays a bug report's recorded match (the SES7 segment, or a first-match process recording) offline in a fresh process and names the first diverging step and region",
       "evidence": "invoked by tools/lint_repo.py"
+    },
+    "replay_terminal_selftest.py": {
+      "class": "keep",
+      "why": "FULL-only native terminal-body receipt and retained-exit consumer tests",
+      "evidence": "invoked by tools/run_gate.py in the replay_terminal unit"
     },
     "report_inbound_liveness.py": {
       "class": "keep",
@@ -1745,6 +1760,11 @@
       "class": "archive",
       "why": "Ghidra untyped-struct-pointer survey",
       "evidence": "F0 triage (docs/fork-inventory.md section 1): the Ghidra DB pipeline (the fork freezes the database)"
+    },
+    "scene_cleaner_fulltest.py": {
+      "class": "keep",
+      "why": "FULL-only scene relocation tests preserving pointer-free scalar bytes and real fixups",
+      "evidence": "invoked by tools/run_gate.py in the replay_scene unit"
     },
     "set_calling_convention.py": {
       "class": "archive",

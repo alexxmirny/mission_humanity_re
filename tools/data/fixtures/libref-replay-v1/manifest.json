@@ -4,15 +4,15 @@
  "version": 1,
  "steps": 5000,
  "provenance": {
-  "commit": "6a4e015db",
-  "recorded": "2026-11-10",
+  "commit": "0c32eff1b5e12ec868619b0a2813faf536a9e84b",
+  "recorded": "2026-12-06",
   "scenario_script": "sp_det.txt",
   "synth_seed": 20260911,
-  "host": "rc22 approved logical Move history/fixed patrol origin; dirty integrated ENv425 image, exact immutable six-module receipt tmp/rc22_followup/current_original_image_receipt.json; old constant QORD reference adjudicated separately; hosted reference, not independent native oracle",
+  "host": "current shipping-bound hosted; source identity F:\\repo\\rel022_build\\tmp\\runs\\fixture-e3-driver\\TL-REPORT-FULL-REPLAY\\20261206T032149_9a034ea81b62\\scratch\\source_identity.json",
   "peers": "single local peer plus one seated AI",
-  "run_dir": "tmp/rc22_followup/fixture_origin_migration/runs/libref-replay-v1/record",
-  "build": "0.0.0-dev+4768d8fd",
-  "stream_from_run": "tmp/rc22_followup/fixture_origin_migration/runs/libref-replay-v1/replay1"
+  "run_dir": "tmp/runs/fixture-e3-driver/TL-REPORT-FULL-REPLAY/20261206T032149_9a034ea81b62/scratch/libref-replay-v1/record/2026-12-06T03-21-50Z_menu_solo",
+  "build": "0.0.0-dev+0c32eff1",
+  "stream_from_run": "tmp/runs/fixture-e3-driver/TL-REPORT-FULL-REPLAY/20261206T032149_9a034ea81b62/scratch/libref-replay-v1/arm1/2026-12-06T03-22-16Z_menu_solo"
  },
  "replay_contract": {
   "flags": {
@@ -141,7 +141,7 @@
   ]
  },
  "step0": {
-  "world_content_hash": "C65ADF8B158F5D49",
+  "world_content_hash": "3754F9DB05F26F4E",
   "world_schema_fp": "7EAA1059",
   "lockstep_combined": "9CDAF75153DD8F09",
   "lockstep_state": "D36DA3EBEA344A2A",
@@ -151,7 +151,7 @@
   "hash_sink_fp": "68AADCE3",
   "hash_manifest_fp": "95DC868F",
   "hash_slice_count": 66,
-  "hash_input_epoch": 2,
+  "hash_input_epoch": 3,
   "hash_kind": 1
  },
  "artifacts": {
@@ -163,9 +163,9 @@
   },
   "world": {
    "file": "world.bin.zz",
-   "raw_bytes": 15554882,
-   "zlib_bytes": 472182,
-   "sha256_raw": "c56c4686802a0094dd51c37e9671765005ab32091d38eaa38651e8025038f99b"
+   "raw_bytes": 15436026,
+   "zlib_bytes": 456232,
+   "sha256_raw": "1b6745a721a151a44390b03b69a3a46d72efb94e94075fd0394d2025755f9da1"
   },
   "orders": {
    "file": "orders.bin.zz",
@@ -190,7 +190,7 @@
   "re_record": "THE SIXTH RECORDING (2026-09-11, user ruling: the recorder exit-step fix and the suppression sink move, taken together in ONE re-record). `pack` rewrites this file wholesale, so the v1-v5 history is carried here in compressed form rather than lost: v1-v2 established the fixture; v3 was superseded by the INJECTOR TAIL-CLEAR (order_queue is hashed WHOLE, 300 slots of 0x44, while only [0, count) is live); v4 cleared the tail in the REPLAY injector only, and that asymmetry was itself a defect the verify guard correctly refused; v5 made the clear an unconditional step-level call in BOTH arms (harness.cpp order_queue_tail_clear), and the residue collapsed to the nine periodic instants. WHAT THE SIXTH CHANGES, and both halves are measured rather than argued. (2) THE RECORDER'S EXIT STEP: exit_on_stop used to ExitProcess from on_sim_step, i.e. at llm_strat_sim_step's ENTRY -- so the stop step's BODY never ran and order_record(), which hangs off llm_strat_order_queue_dispatch's entry inside that body, never snapshotted it. v5's mh_orders.bin therefore stopped at step 4999 while mh_clock.bin carried all 5000, the replay injected k=0 on the final step, and the standalone reference host came out one order short there. The exit is now deferred by one step boundary (consumed at the next on_sim_step or on_sim_tick, both provably after the body, with g_active already false so nothing of step N+1 is observed). MEASURED: mh_orders.bin is BYTE-IDENTICAL to v5 for its whole 3966632-byte prefix and gains exactly 1800 bytes = 25 records, all tagged step 5000, all of one identity (unit_index 1, owner_and_kind 0x80, param0 0x12, order_code 0x0B) -- the synth_move mothership move. mh_clock.bin is BYTE-IDENTICAL to v5 (5000 doubles both): the clock was never truncated, only the orders were. (3) SUPPRESSION AT THE SINK: replay_suppress_enqueue's check moved from mh::orders::promoted::enqueue (the thunk behind the game's 0x00466094 entry) to mh::orders::detail::enqueue. The wrapper gate saw only callers that crossed that entry, so every libmh-internal caller the rebind sends straight to our body walked past it -- including the harness's own synth_move workload, which appended one order per step the flag was supposed to have stopped. This CHANGES THE REPLAY TRAJECTORY (internal enqueues now return 0), which is why the hash streams legitimately moved and why a re-record was owed. THE RECORD ARM IS UNTOUCHED BY IT -- suppression is gated on order_mode==2 -- which is what the byte-identical prefix above independently confirms. THE RESIDUE SHRANK, and the guard was not relaxed to make it: verify PASSES fail-closed with attribute() untouched and --accept-marks NOT passed. 55 of 61 regions are identical across all 5000 steps (v5: 53), and the two declared marks are GONE -- the `units` blip at step 76 and the persistent `p1_local` AI-influence-grid mark from step 676 both had the un-suppressed workload order as their trigger, so closing the gate removed them at the source rather than excusing them. The nine periodic instants [75, 675, ... 4875] and their +0-step re-convergence remain, unchanged, as the sampling-instant mechanism attribute() has always described. counts-guard reproduces exactly (9 mid-step arrivals, 0 of them 0 -> n) and that run's mh_orders.bin and mh_clock.bin are byte-identical to the committed pair. world.bin is NOT byte-identical to v5 and that is expected: 66438 dwords differ, 60647 of them holding a user-space address in BOTH runs with a dominant constant delta of -5120 (a heap base shift), and registry_span_ptrs moves 107470 -> 106670 -- per-run pointer material, which the header counts precisely so it is visible rather than silent. The header's world-independent fields are unchanged, including lockstep_state = 52976C9B8B49D2A8, block_count 829, region_head_ptrs 11, and both build fingerprints. worldtest on the new blob: 13 checks, 0 failures. Same seed (20260911), scenario, flags and single-peer local lane as every recording since v1.",
   "counts_guard": {
    "checked": true,
-   "source_run": "tmp/rc22_followup/fixture_origin_migration/runs/libref-replay-v1/record",
+   "source_run": "tmp/runs/fixture-e3-driver/TL-REPORT-FULL-REPLAY/20261206T032149_9a034ea81b62/scratch/libref-replay-v1/record/2026-12-06T03-21-50Z_menu_solo",
    "source_orders_sha256": "601bedd12f987423de52d7c75211802931f6fa15c0231d1d4777690335570a3e",
    "steps_measured": 5000,
    "phase_samples": {

@@ -36,16 +36,27 @@ use crate::machine::wide;
 pub const ENV_CHANNEL: &str = "MH_CRASH_CHANNEL";
 pub const ENV_MARKER: &str = "MH_CRASH_MARKER";
 
-/// The minidump flags plan decision D12 names: data segments (so globals are readable),
-/// recently-unloaded modules (so a fault in one is still attributable) and the per-thread OS
-/// information.
-///
-/// **`WithFullMemory` IS DELIBERATELY ABSENT AND MUST STAY ABSENT.** It is the flag that turns a
-/// 2 MB dump into the game's entire address space -- hundreds of megabytes a player has to upload
-/// and that contains whatever was in memory at the time. The whole report is capped at 64 MB at the
-/// collector's edge (plan D14), and a full-memory dump of this game would not fit inside it even
-/// once.
-const FLAGS: u32 = 1 /* WithDataSegs */ | (1 << 5) /* WithUnloadedModules */ | (1 << 8) /* WithProcessThreadData */;
+/// Standard reports retain the original data-segment, unloaded-module and thread-data capture.
+/// Full memory is an explicit local-only diagnostic: it can contain credentials and other private
+/// process data. Its compressed size must be measured, not inferred from the raw size. Opting in
+/// does not change the report budget or consent policy and never adds this file to a report.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DumpProfile {
+    Standard,
+    FullMemory,
+}
+
+impl DumpProfile {
+    fn flags(self) -> u32 {
+        let standard = 1 /* WithDataSegs */ | (1 << 5) /* WithUnloadedModules */
+            | (1 << 8) /* WithProcessThreadData */;
+        match self {
+            Self::Standard => standard,
+            // WithFullMemory: all accessible process memory.
+            Self::FullMemory => standard | 2,
+        }
+    }
+}
 
 /// What the DLL wrote when it faulted.
 ///
@@ -292,24 +303,71 @@ fn wait_zero(h: isize) -> bool {
 /// own attempt (the `with_exception` branch above) is not trusted for this even when it reports
 /// success, because LA4 measured that a 64-bit `MiniDumpWriteDump` silently produces no Exception
 /// stream for a WOW64 target regardless of which branch "worked".
-pub fn write_dump(marker: &Marker, marker_path: &Path, dest: &Path) -> Result<u64, String> {
+///
+/// Full-memory diagnostics require the original x86 context. Missing/truncated sidecars refuse
+/// before capturing memory; append failure is an explicit failure, never a successful diagnostic.
+pub fn write_dump(
+    marker: &Marker,
+    marker_path: &Path,
+    dest: &Path,
+    profile: DumpProfile,
+) -> Result<u64, String> {
     use minidump_writer::crash_context::CrashContext;
     use minidump_writer::minidump_writer::MinidumpWriter;
     use minidump_writer::MinidumpType;
+    use std::io::{Seek, SeekFrom};
 
     if marker.pid == 0 {
         return Err("the marker names no process to dump".to_string());
     }
+    let full_context = if profile == DumpProfile::FullMemory {
+        if !marker.has_context {
+            return Err("full-memory diagnostic requires the original .ctx32 fault context".into());
+        }
+        let ctx_path = Marker::ctx32_path(marker_path);
+        let ctx32 = std::fs::read(&ctx_path).map_err(|e| {
+            format!(
+                "cannot read full-memory fault context {}: {e}",
+                ctx_path.display()
+            )
+        })?;
+        let need = std::mem::size_of::<EXCEPTION_RECORD32>() + std::mem::size_of::<WOW64_CONTEXT>();
+        if ctx32.len() < need {
+            return Err(format!(
+                "full-memory fault context {} is {} bytes, need at least {need}",
+                ctx_path.display(),
+                ctx32.len()
+            ));
+        }
+        Some(ctx32)
+    } else {
+        None
+    };
     if let Some(parent) = dest.parent() {
         std::fs::create_dir_all(parent)
             .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
     }
-    let flags = MinidumpType::from_bits_truncate(FLAGS);
+    let flags = MinidumpType::from_bits_truncate(profile.flags());
+    // Additional sensitive diagnostics never overwrite an older capture. Keep this handle across
+    // the exception-pointer retry so that retry truncates only the file this invocation created.
+    // Standard retains its existing replace-at-destination behavior.
+    let mut file = match profile {
+        DumpProfile::Standard => std::fs::File::create(dest),
+        DumpProfile::FullMemory => std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(dest),
+    }
+    .map_err(|e| format!("cannot create {}: {e}", dest.display()))?;
 
     let mut last = String::new();
     for with_exception in [true, false] {
-        let mut file = std::fs::File::create(dest)
-            .map_err(|e| format!("cannot create {}: {e}", dest.display()))?;
+        if !with_exception {
+            file.set_len(0)
+                .map_err(|e| format!("cannot reset {} for retry: {e}", dest.display()))?;
+            file.seek(SeekFrom::Start(0))
+                .map_err(|e| format!("cannot rewind {} for retry: {e}", dest.display()))?;
+        }
         let cc = CrashContext {
             exception_pointers: if with_exception {
                 marker.pointers as *const _
@@ -329,7 +387,18 @@ pub fn write_dump(marker: &Marker, marker_path: &Path, dest: &Path) -> Result<u6
                 // dist LA5. Regardless of which branch above "worked": append a real Exception
                 // stream from mh.dll's own capture when there is one to append. See the sidecar
                 // note on the function above for why this does not trust `with_exception`'s report.
-                if marker.has_context {
+                if let Some(ctx32) = full_context {
+                    append_exception_stream(dest, &ctx32, marker).map_err(|e| {
+                        format!(
+                            "full-memory diagnostic incomplete at {}: cannot append original fault context: {e}",
+                            dest.display()
+                        )
+                    })?;
+                    log::line(format!(
+                        "crash: exception stream appended from {}",
+                        Marker::ctx32_path(marker_path).display()
+                    ));
+                } else if marker.has_context {
                     let ctx_path = Marker::ctx32_path(marker_path);
                     match std::fs::read(&ctx_path) {
                         Ok(ctx32) => match append_exception_stream(dest, &ctx32, marker) {
@@ -373,6 +442,7 @@ pub fn write_dump(marker: &Marker, marker_path: &Path, dest: &Path) -> Result<u6
             }
         }
     }
+    drop(file);
     let _ = std::fs::remove_file(dest);
     Err(format!("cannot write a minidump: {last}"))
 }
@@ -463,17 +533,20 @@ fn append_exception_stream(dest: &Path, ctx32: &[u8], marker: &Marker) -> Result
         .map_err(|e| format!("cannot read the stream directory: {e}"))?;
 
     // Step 2: the CONTEXT bytes, appended whole.
-    let ctx_rva = file
-        .seek(SeekFrom::End(0))
-        .map_err(|e| format!("cannot seek to the end of {}: {e}", dest.display()))?
-        as u32;
+    let ctx_rva = u32::try_from(
+        file.seek(SeekFrom::End(0))
+            .map_err(|e| format!("cannot seek to the end of {}: {e}", dest.display()))?,
+    )
+    .map_err(|_| "dump is too large for an appended 32-bit CONTEXT RVA".to_string())?;
     file.write_all(ctx_bytes)
         .map_err(|e| format!("cannot append the CONTEXT stream: {e}"))?;
 
     // Step 3: the MINIDUMP_EXCEPTION_STREAM, pointing at the CONTEXT bytes just written.
-    let exc_rva =
+    let exc_rva = u32::try_from(
         file.stream_position()
-            .map_err(|e| format!("cannot get the current file position: {e}"))? as u32;
+            .map_err(|e| format!("cannot get the current file position: {e}"))?,
+    )
+    .map_err(|_| "dump is too large for an appended 32-bit Exception RVA".to_string())?;
     let mut info = [0u64; 15];
     for (dst, src) in info.iter_mut().zip(rec.ExceptionInformation.iter()) {
         *dst = *src as u64;
@@ -500,9 +573,11 @@ fn append_exception_stream(dest: &Path, ctx32: &[u8], marker: &Marker) -> Result
         .map_err(|e| format!("cannot append the exception stream: {e}"))?;
 
     // Step 4: the new directory -- the old entries, verbatim, plus one for the Exception stream.
-    let new_dir_rva =
+    let new_dir_rva = u32::try_from(
         file.stream_position()
-            .map_err(|e| format!("cannot get the current file position: {e}"))? as u32;
+            .map_err(|e| format!("cannot get the current file position: {e}"))?,
+    )
+    .map_err(|_| "dump is too large for an appended 32-bit directory RVA".to_string())?;
     file.write_all(&dir_bytes)
         .map_err(|e| format!("cannot append the stream directory: {e}"))?;
     let new_entry = MINIDUMP_DIRECTORY {
@@ -626,15 +701,10 @@ mod tests {
         assert_eq!(p, Path::new(r"C:\games\mh\logs\mh_crash_1234.marker.ctx32"));
     }
 
-    /// The flag word, spelled out. Written as a test rather than a comment because the one thing
-    /// that must never quietly change is the absence of `WithFullMemory` (1 << 1).
+    /// The ordinary report profile remains unchanged; full memory is a separate opt-in.
     #[test]
-    fn the_dump_is_not_a_full_memory_dump() {
-        assert_eq!(FLAGS, 0x0000_0121);
-        assert_eq!(FLAGS & (1 << 1), 0, "WithFullMemory must never be set");
-        assert_ne!(FLAGS & 1, 0, "WithDataSegs");
-        assert_ne!(FLAGS & (1 << 5), 0, "WithUnloadedModules");
-        assert_ne!(FLAGS & (1 << 8), 0, "WithProcessThreadData");
+    fn the_standard_dump_is_not_a_full_memory_dump() {
+        assert_eq!(DumpProfile::Standard.flags(), 0x0000_0121);
     }
 
     // ---- the dump itself, written and then READ BACK ------------------------------------------
@@ -711,13 +781,13 @@ mod tests {
         // The real path never meets it -- the game has been running for minutes and is blocked
         // inside its own handler -- so the retry belongs here, in the fixture, and not in
         // `write_dump`, where it would paper over a genuine failure to read a crashed process.
-        let mut res = write_dump(&marker, &marker_path, &dest);
+        let mut res = write_dump(&marker, &marker_path, &dest, DumpProfile::Standard);
         for _ in 0..40 {
             if res.is_ok() {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(50));
-            res = write_dump(&marker, &marker_path, &dest);
+            res = write_dump(&marker, &marker_path, &dest, DumpProfile::Standard);
         }
         let _ = victim.kill();
         let _ = victim.wait();
@@ -802,13 +872,13 @@ mod tests {
             pointers: 0,
             ..Marker::default()
         };
-        let mut res = write_dump(&marker, &marker_path, &dest);
+        let mut res = write_dump(&marker, &marker_path, &dest, DumpProfile::Standard);
         for _ in 0..40 {
             if res.is_ok() {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(50));
-            res = write_dump(&marker, &marker_path, &dest);
+            res = write_dump(&marker, &marker_path, &dest, DumpProfile::Standard);
         }
         let _ = victim.kill();
         let _ = victim.wait();
@@ -955,4 +1025,6 @@ mod tests {
         assert!(!ch.crashed(), "nothing has signalled it");
         std::fs::remove_dir_all(&dir).ok();
     }
+
+    include!("crash_full_memory_tests.rs");
 }

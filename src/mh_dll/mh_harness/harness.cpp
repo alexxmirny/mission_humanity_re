@@ -27,6 +27,7 @@
 #include <stddef.h> // offsetof -- the mask offsets come from the generated struct mirrors
 #include <stdint.h>
 #include <cstdlib>
+#include <cstdio>
 #include <cstring>
 #include <intrin.h> // _ReturnAddress -- Sect. 9j rand call-site attribution
 
@@ -79,6 +80,7 @@
 #include "mh_order_stream.h"
 #include "config1.h"   // mp:D29: configuration (1) -- the spine-free arm's guards + refusals
 #include "hash_kind.h" // tooling:TL-HARN-INCHASH: hash_kind 1 (FNV walk) | 2 (incremental core)
+#include "replay_terminal.h"
 #include "include/mh_storage_policy_save_layout.h"
 #include "include/mh_order_tasks.h"
 
@@ -297,9 +299,10 @@ struct Config {
     int world_capture = 0;
     int world_in      = 0; // replay: import mh_world_in.bin (a world blob) over the loaded scene at the seed step
 
-    int seed_mode    = 0; // 0=dump, 1=inject, 2=off
-    int stop_step    = 0; // step at which to write final report / exit (0 = run forever)
-    int exit_on_stop = 0; // 1 = ExitProcess after the final report
+    int seed_mode       = 0; // 0=dump, 1=inject, 2=off
+    int stop_step       = 0; // step at which to write final report / exit (0 = run forever)
+    int exit_on_stop    = 0; // 1 = ExitProcess after the final report
+    int replay_terminal = 0; // require a durable receipt after the final native body returns
     // TL-HARN-CLEANCLOSE: 1 = at stop_step, after the final report is flushed, close the open MP
     // session in place (MH_Session_HarnessStop) so the match's end-of-match lines exist. A no-op in
     // a run with no session and no transport; 0 is the escape hatch, not a mode anything uses.
@@ -1424,15 +1427,18 @@ char g_world_out[MAX_PATH]; // LIB-WORLD: the step-0 world blob, in the run fold
 char g_orders_path[MAX_PATH], g_orders_out[MAX_PATH];
 
 // ---- order record/replay state ------------------------------------------------------------------
-namespace os          = mh::order_stream;
-bool       g_rec_open = false;
-uint8_t   *g_replay   = nullptr;
-os::reader g_order_reader;
-uint32_t   g_replay_hashes = 0, g_replay_entries = 0;
-bool       g_order_phase_pending = false;
-uint32_t   g_record_last_step = 0, g_record_hash_step = 0;
-uint8_t    g_order_pair[2 * (os::SAMPLE_HEADER_BYTES + ORDER_QCAP * ORDER_SIZE)];
-size_t     g_order_pair_bytes = 0;
+namespace os                             = mh::order_stream;
+bool                          g_rec_open = false;
+uint8_t                      *g_replay   = nullptr;
+os::reader                    g_order_reader;
+uint32_t                      g_replay_hashes = 0, g_replay_entries = 0;
+mh::harness_terminal::tracker g_replay_terminal;
+long                          g_replay_terminal_hold = 0; // separate from releasable UI fences and skipped-body holds
+void                          fence_freeze_clock();
+bool                          g_order_phase_pending = false;
+uint32_t                      g_record_last_step = 0, g_record_hash_step = 0;
+uint8_t                       g_order_pair[2 * (os::SAMPLE_HEADER_BYTES + ORDER_QCAP * ORDER_SIZE)];
+size_t                        g_order_pair_bytes = 0;
 // A successful live import ends these continuous files, not the configured mode or observers.
 bool     g_capture_active    = true;
 uint64_t g_record_clock_bits = 0;
@@ -1648,6 +1654,26 @@ void append_line(const char *path, const char *s) {
     mh_logq_write(path, s, n);
 }
 
+void replay_terminal_present() {
+    auto &t = g_replay_terminal;
+    if (!t.enabled() || !t.hold || t.queued) return;
+    char line[384];
+    if (!t.complete(g_step, g_replay_hashes, g_replay_entries)) {
+        t.refuse("incomplete-counts");
+        wsprintfA(line, "; REPLAY TERMINAL REFUSED reason=%s expected=%lu entered=%lu completed=%lu clocks=%lu\n",
+                  t.failure, (unsigned long)t.expected, (unsigned long)t.entered,
+                  (unsigned long)t.completed, (unsigned long)t.clocks);
+    } else {
+        wsprintfA(line, "; REPLAY TERMINAL v=1 reason=stop_step expected=%lu entered=%lu completed=%lu "
+                        "HASH=%lu ENTRY=%lu clocks=%lu hash_clock=%08X%08X boundary=present\n",
+                  (unsigned long)t.expected, (unsigned long)t.entered, (unsigned long)t.completed,
+                  (unsigned long)g_replay_hashes, (unsigned long)g_replay_entries, (unsigned long)t.clocks,
+                  (unsigned)(t.hash_clock >> 32), (unsigned)t.hash_clock);
+    }
+    append_line(g_log_path, line);
+    t.published(mh_logq_ticket());
+    log_flush();
+}
 // ---- THE ARMING SIGNAL (fork F2G, ruling Q6) -----------------------------------------------------
 //
 // `[harness] enable=1` in mh_net.ini, and nothing else. Default OFF when the key or the whole
@@ -1850,6 +1876,7 @@ void load_config() {
     g_cfg.world_in            = mh_ini_get_int("harness", "world_in", g_cfg.world_in, g_ini_path);
     g_cfg.stop_step           = mh_ini_get_int("harness", "stop_step", g_cfg.stop_step, g_ini_path);
     g_cfg.exit_on_stop        = mh_ini_get_int("harness", "exit_on_stop", g_cfg.exit_on_stop, g_ini_path);
+    g_cfg.replay_terminal     = mh_ini_get_int("harness", "replay_terminal", g_cfg.replay_terminal, g_ini_path);
     g_cfg.close_on_stop       = mh_ini_get_int("harness", "close_on_stop", g_cfg.close_on_stop, g_ini_path);
     g_cfg.fixed_step          = mh_ini_get_int("harness", "fixed_step", g_cfg.fixed_step, g_ini_path);
     g_cfg.pin_fpu             = mh_ini_get_int("harness", "pin_fpu", g_cfg.pin_fpu, g_ini_path);
@@ -2266,6 +2293,10 @@ void seed_dump() { seed_dump_to(g_seed_out); }
 // mp:D37b: the scoped body mode. -1 = off (the shipped path: sim_step_detour tail-jumps as always).
 long g_body_mode      = -1;
 long g_body_mode_save = 0;
+// The frame clock remains offline; the complete native scheduler still needs MP's exact
+// interval and release_due path. Its save is per invocation on the detour's stack.
+long g_tick_mode       = -1;
+long g_tick_frame_mode = -1; // receipt only; never used to restore a nested invocation
 // SCENE REPLAY (field-report scene dump): import the recorded world blob (mh_world_in.bin beside mh.exe)
 // OVER whatever scene the replay lane loaded, before the seed. libmh_import_world is the full re-derive
 // (byte half + the seven fixups + the nav graph rebuilt from the blob's trailer); the session-begun latch
@@ -2382,27 +2413,55 @@ void seed_inject(bool imported_scene = false) {
     const int was  = (int)*side;
     if (g_cfg.replay_seat >= 0 && g_cfg.replay_seat < PLAYER_PROF_COUNT) *side = (uint16_t)g_cfg.replay_seat;
     const unsigned mode = *reinterpret_cast<const uint8_t *>(mh::addr::_G_LLM_GAME_SESSION_MODE);
-    // The recorded session mode is applied to the sim BODY only (sim_step_detour's scoped arm): the
-    // frame around it -- time_tick's pacing, sim_tick's catch-up, the UI -- stays in the replay's own
-    // mode, because a peerless process running the lockstep pacing never steps like the recording
-    // did (MEASURED: a whole-process mode 3 diverged in the clock column from step 2).
+    // The complete native sim_tick and its body use the recorded mode. The tick detour
+    // restores the carrier mode saved BEFORE this import, so frame time_tick/input/UI
+    // cannot run live lockstep silence maintenance while the tape owns funding.
     if (g_cfg.replay_session_mode >= 0) g_body_mode = g_cfg.replay_session_mode;
     char line[240];
     wsprintfA(line, "; [replay] seat: PlayerSide %d -> %d (replay_seat=%d); session_mode %u, the sim body "
-                    "runs in %d\n",
-              was, (int)*side, g_cfg.replay_seat, mode, g_body_mode >= 0 ? g_body_mode : (int)mode);
+                    "runs in %d frame_mode=%ld tick_mode=%ld\n",
+              was, (int)*side, g_cfg.replay_seat, mode, g_body_mode >= 0 ? g_body_mode : (int)mode,
+              g_tick_frame_mode, g_tick_mode);
     append_line(g_log_path, line);
+}
+
+uint32_t on_sim_tick_mode_enter() {
+    auto         *mode  = reinterpret_cast<uint8_t *>(mh::addr::_G_LLM_GAME_SESSION_MODE);
+    const uint8_t frame = *mode;
+    const uint8_t tick  = static_cast<uint8_t>(g_tick_mode);
+    g_tick_frame_mode   = frame;
+    *mode               = tick;
+    return uint32_t(frame) | (uint32_t(tick) << 8);
+}
+void on_sim_tick_mode_exit(uint32_t scope) {
+    auto         *mode = reinterpret_cast<uint8_t *>(mh::addr::_G_LLM_GAME_SESSION_MODE);
+    const uint8_t tick = static_cast<uint8_t>(scope >> 8);
+    if (*mode == tick) {
+        *mode = static_cast<uint8_t>(scope);
+    } else {
+        // A genuine native gameover/mode transition is not an instrumentation override.
+        // Keep it, including on later tape ticks, rather than reasserting initial mode 3.
+        g_tick_mode = *mode;
+        if (g_body_mode >= 0) g_body_mode = *mode;
+    }
 }
 
 void on_sim_step_body_enter() {
     auto *m          = reinterpret_cast<uint8_t *>(mh::addr::_G_LLM_GAME_SESSION_MODE);
     g_body_mode_save = *m;
     *m               = (uint8_t)g_body_mode;
+    g_replay_terminal.enter(g_step);
 }
 void on_sim_step_body_exit() {
     auto *m = reinterpret_cast<uint8_t *>(mh::addr::_G_LLM_GAME_SESSION_MODE);
     // The body itself may END the session (presence_lost writes the mode at game over); keep its word.
     if (*m == (uint8_t)g_body_mode) *m = (uint8_t)g_body_mode_save;
+    // This observer is called only AFTER the existing scoped CALL to the native body returned.
+    g_replay_terminal.leave(g_step);
+    if (g_replay_terminal.hold) {
+        g_replay_terminal_hold = 1;
+        fence_freeze_clock(); // after restoration: never alter clocks read by body N
+    }
 }
 
 // ---- LIB-BOOT: the post-cfg prototype snapshot ---------------------------------------------------
@@ -2769,9 +2828,11 @@ void world_snapshot_capture(uint64_t combined, uint64_t state, uint64_t clock) {
     // at rather than the total. `got` below is the real length and is what gets written out.
     const size_t need = w::capture_capacity();
     uint8_t     *blob = static_cast<uint8_t *>(HeapAlloc(GetProcessHeap(), 0, need));
-    char         line[400];
+    // Include the complete bounded output path as well as the snapshot metadata.
+    char line[MAX_PATH + 400];
     if (blob == nullptr) {
-        wsprintfA(line, "; WORLD SNAPSHOT: HeapAlloc failed for %lu bytes\n", (unsigned long)need);
+        std::snprintf(line, sizeof(line), "; WORLD SNAPSHOT: HeapAlloc failed for %lu bytes\n",
+                      (unsigned long)need);
         append_line(g_log_path, line);
         log_flush();
         return;
@@ -2780,8 +2841,9 @@ void world_snapshot_capture(uint64_t combined, uint64_t state, uint64_t clock) {
     size_t    got = 0;
     const int rc  = w::capture(blob, need, &got, p);
     if (rc != w::WORLD_OK) {
-        wsprintfA(line, "; WORLD SNAPSHOT: capture FAILED rc=%d (need %lu bytes)\n", rc,
-                  (unsigned long)need);
+        std::snprintf(line, sizeof(line),
+                      "; WORLD SNAPSHOT: capture FAILED rc=%d (need %lu bytes)\n", rc,
+                      (unsigned long)need);
         append_line(g_log_path, line);
         log_flush();
         HeapFree(GetProcessHeap(), 0, blob);
@@ -2797,19 +2859,19 @@ void world_snapshot_capture(uint64_t combined, uint64_t state, uint64_t clock) {
     // be checked against the run's own `%lu <clock> <combined> <state>` line -- which the next
     // statement at the call site writes -- rather than only against a field the capture itself
     // chose. Two independent readings of one instant is the whole point of taking them together.
-    wsprintfA(line,
-              "; WORLD SNAPSHOT: %d blocks, %lu bytes -> %s  content=%08lX%08lX  step=%lu"
-              "  lockstep=%08lX%08lX state=%08lX%08lX  masks=%lu  sinkfp=%08lX manifestfp=%08lX"
-              "  ptrs head=%lu span=%lu\n",
-              mh::state::WORLD_SNAPSHOT_BLOCK_COUNT, (unsigned long)got, g_world_out,
-              (unsigned long)(h->base.content_hash >> 32),
-              (unsigned long)(h->base.content_hash & 0xffffffffu), (unsigned long)h->step,
-              (unsigned long)(h->lockstep_combined >> 32),
-              (unsigned long)(h->lockstep_combined & 0xffffffffu),
-              (unsigned long)(h->lockstep_state >> 32),
-              (unsigned long)(h->lockstep_state & 0xffffffffu), (unsigned long)h->mask_flags,
-              (unsigned long)h->hash_sink_fp, (unsigned long)h->hash_manifest_fp,
-              (unsigned long)h->region_head_ptrs, (unsigned long)h->registry_span_ptrs);
+    std::snprintf(line, sizeof(line),
+                  "; WORLD SNAPSHOT: %d blocks, %lu bytes -> %s  content=%08lX%08lX  step=%lu"
+                  "  lockstep=%08lX%08lX state=%08lX%08lX  masks=%lu  sinkfp=%08lX manifestfp=%08lX"
+                  "  ptrs head=%lu span=%lu\n",
+                  mh::state::WORLD_SNAPSHOT_BLOCK_COUNT, (unsigned long)got, g_world_out,
+                  (unsigned long)(h->base.content_hash >> 32),
+                  (unsigned long)(h->base.content_hash & 0xffffffffu), (unsigned long)h->step,
+                  (unsigned long)(h->lockstep_combined >> 32),
+                  (unsigned long)(h->lockstep_combined & 0xffffffffu),
+                  (unsigned long)(h->lockstep_state >> 32),
+                  (unsigned long)(h->lockstep_state & 0xffffffffu), (unsigned long)h->mask_flags,
+                  (unsigned long)h->hash_sink_fp, (unsigned long)h->hash_manifest_fp,
+                  (unsigned long)h->region_head_ptrs, (unsigned long)h->registry_span_ptrs);
     append_line(g_log_path, line);
     log_flush(); // same reason as the boot capture's: a short run must not lose its evidence line
     HeapFree(GetProcessHeap(), 0, blob);
@@ -3901,8 +3963,25 @@ void     order_replay_inject(os::phase phase) {
         log_flush();
         ExitProcess(3);
     }
-    if (sample.count) memcpy(reinterpret_cast<void *>(ADDR_ORDER_QUEUE()), sample.records,
-                                 size_t(sample.count) * ORDER_SIZE);
+    if (sample.count) {
+        const uintptr_t live = ADDR_ORDER_QUEUE();
+        memcpy(reinterpret_cast<void *>(live), sample.records, size_t(sample.count) * ORDER_SIZE);
+        if (phase == os::phase::hash) {
+            constexpr int   index  = mh::state::HIDX_ORDER_QUEUE;
+            const auto     &r      = REGIONS[index];
+            const uintptr_t mirror = mh::state::hash_base(index);
+            // HASH may contain new input since the preceding body. The ordinary gather ran
+            // before this injection; publish only its stock-shaped hash view, not another
+            // stateful CanonGather and never a dead-tail clear or an owned codec's storage.
+            if (live != mirror &&
+                !mh::state::owner_serves(r.rid, r.offset, mh::state::hash_len(index))) {
+                const uint32_t count = sample.count < mh::state::ORDER_QUEUE_CAP
+                                               ? sample.count
+                                               : mh::state::ORDER_QUEUE_CAP;
+                memcpy(reinterpret_cast<void *>(mirror), sample.records, size_t(count) * ORDER_SIZE);
+            }
+        }
+    }
     *reinterpret_cast<int *>(ADDR_ORDER_QCOUNT()) = int(sample.count); // ZERO is explicit too
     if (phase == os::phase::hash) {
         ++g_replay_hashes;
@@ -4265,6 +4344,10 @@ void on_sim_tick() {
     // skips it ("prologue != frame / already hooked") and TEV_SIMTICK never fired. Must precede every
     // early return below. (2026-07-20)
     MH_Temporal_Event(4 /*TEV_SIMTICK*/);
+    if (g_replay_terminal_hold) {
+        fence_freeze_clock();
+        return; // do not fall through to the track/fixed pin and fund an unrecorded body
+    }
     // P0-SPDET: advance the pinned wall clock exactly once per frame. Must precede the early returns
     // below for the same reason the temporal event does -- a clock that stops advancing when a
     // clock-track replay is active would freeze time_tick's dt at 0 and silently change the run.
@@ -8455,8 +8538,10 @@ bool g_exit_after_body = false;
 
 void exit_after_body_if_latched() {
     if (!g_exit_after_body) return;
-    g_exit_after_body = false;              // one-shot: prof_report() must not re-enter this on a nested path
-    patrol_sample(mstep() + 1, g_step + 1); // Actual post-body tail, not a pre-body stop assertion.
+    if (!g_replay_terminal.may_exit(mh_logq_ticket_done(g_replay_terminal.ticket))) return;
+    g_exit_after_body = false; // one-shot: prof_report() must not re-enter this on a nested path
+    if (!g_replay_terminal.enabled())
+        patrol_sample(mstep() + 1, g_step + 1); // legacy diagnostic tail, not a captured replay step
     prof_report();
     log_flush(); // prof_report() appends after the stop block's own flush
     ExitProcess(0);
@@ -14361,6 +14446,14 @@ void on_sim_step() {
     pip_tick();                        // hotfix rc9.4 bldg_pip_guard -- the bad-pip fixture (same placement)
 
     const uint64_t clock = *reinterpret_cast<const uint64_t *>(mh::state::hash_base(IDX_CLOCK)); // game_clock bits
+    if (g_replay_terminal.enabled()) {
+        const bool available = g_clock_trk && g_step > 0 && g_step <= g_clock_n;
+        uint64_t   recorded  = 0;
+        if (available) memcpy(&recorded, &g_clock_trk[g_step - 1], sizeof(recorded));
+        g_replay_terminal.observe_clock(g_step, clock, available, recorded);
+        if (g_cfg.stop_step != (int)g_replay_terminal.expected)
+            g_replay_terminal.refuse("stop-target-changed");
+    }
     // Keep the original sampling instant. With orders, publish this clock only once the real
     // HASH/ENTRY pair completes, so an import can discard a pending pair without leaving a clock.
     // Standalone clock capture has no ENTRY phase and publishes directly.
@@ -14579,6 +14672,8 @@ void on_console(const char *line) {
     }
     u[i]     = '\0';
     auto has = [&](const char *k) { for (int j = 0; u[j]; ++j){ int m=0; while(k[m]&&u[j+m]==k[m])++m; if(!k[m])return true; } return false; };
+    if (has("HLOAD") || has("HSTOP") || has("HGO") || has("HRESET"))
+        g_replay_terminal.refuse("console-axis-change");
     if (has("HDUMP")) {
         seed_dump();
         append_line(g_log_path, "; console: HDUMP\n");
@@ -14763,16 +14858,43 @@ __declspec(naked) void sim_tick_detour() {
         call on_sim_tick
         popfd
         popad
-                            // C6. The CMP clobbers EFLAGS after the POPFD restored them. Safe here and only here: this is a
-                            // FUNCTION ENTRY, and neither llm_strat_sim_tick's Watcom prologue nor our entry thunk reads
-                            // incoming flags -- an entry takes its arguments in registers and on the stack, never in the
-                            // status word. Do not copy this pattern to a mid-function splice. (Same note as
-                            // net_lockstep.cpp's time_tick_detour, which is where this pattern comes from.)
+                            // Function-entry CMPs are safe: neither native prologue nor promoted
+                            // thunk consumes incoming flags (C6). Ordinary runs retain the tail JMP.
+        cmp  dword ptr [g_tick_mode], -1
+        je   tick_unscoped
+        cmp  byte ptr [g_active], 0
+        je   tick_unscoped
+            // Keep the mode pair on THIS invocation's stack. Native sim_tick is
+            // void(void), ends in RET, and preserves its caller's register frame.
+        sub  esp, 4
+        pushad
+        pushfd
+        call on_sim_tick_mode_enter
+        mov  dword ptr [esp + 36], eax
+        popfd
+        popad
         cmp  dword ptr [g_tick_promoted], 0
-        jne  promoted
-        jmp  dword ptr [g_tick_tramp] // stolen prologue + jmp back to sim_tick+8
-    promoted:
-        jmp  dword ptr [g_tick_promoted] // the generated entry thunk -> mh::lockstep::sim_tick
+        jne  tick_scoped_promoted
+        call dword ptr [g_tick_tramp]
+        jmp  tick_scoped_done
+    tick_scoped_promoted:
+        call dword ptr [g_tick_promoted]
+    tick_scoped_done:
+        pushad
+        pushfd
+        push dword ptr [esp + 36]
+        call on_sim_tick_mode_exit
+        add  esp, 4
+        popfd
+        popad
+        lea  esp, [esp + 4]
+        ret
+    tick_unscoped:
+        cmp  dword ptr [g_tick_promoted], 0
+        jne  tick_promoted
+        jmp  dword ptr [g_tick_tramp]
+    tick_promoted:
+        jmp  dword ptr [g_tick_promoted]
     }
 }
 
@@ -14821,19 +14943,21 @@ __declspec(naked) void sim_step_detour() {
                             // own return would have. Do not copy this to a mid-function splice.
         cmp  dword ptr [g_sim_hold], 0
         jne  sim_step_held
-            // mp:D37b: the replay's SCOPED body mode. CALL (not JMP) the body so the recorded session
-            // mode can be put back after it: `void (void)`, no stack arguments, so a call through the
-            // stolen-prologue trampoline (or the promoted thunk) returns here exactly as it would have
-            // returned to our caller. Off (-1) in every run but a field replay.
+        cmp  dword ptr [g_replay_terminal_hold], 0
+        jne  sim_step_held // belt-and-braces: a completed strict replay can never execute N+1
+                          // mp:D37b: the replay's SCOPED body mode. CALL (not JMP) the body so the recorded session
+                          // mode can be put back after it: `void (void)`, no stack arguments, so a call through the
+                          // stolen-prologue trampoline (or the promoted thunk) returns here exactly as it would have
+                          // returned to our caller. Off (-1) in every run but a field replay.
         cmp  dword ptr [g_body_mode], -1
         jne  sim_step_scoped
-            // RI-SIM / SIM1F domain-root PROMOTED-GOLDEN (C6 rebind, mirroring sim_tick_detour above): with
-            // [promote] sim_step=1 the detour falls through to OUR entry thunk instead of the original body,
-            // AFTER on_sim_step hashed the pre-body state, so the per-step golden trajectory measures our
-            // body against the original's. The CMP clobbers EFLAGS after POPFD restored them -- safe here
-            // and only here because this is a FUNCTION ENTRY: neither llm_strat_sim_step's Watcom prologue
-            // nor our entry thunk reads incoming flags. The thunk is jumped to (tail), so it returns
-            // straight to llm_strat_sim_step's caller, skipping the original body. Do not copy to a
+                          // RI-SIM / SIM1F domain-root PROMOTED-GOLDEN (C6 rebind, mirroring sim_tick_detour above): with
+                          // [promote] sim_step=1 the detour falls through to OUR entry thunk instead of the original body,
+                          // AFTER on_sim_step hashed the pre-body state, so the per-step golden trajectory measures our
+                          // body against the original's. The CMP clobbers EFLAGS after POPFD restored them -- safe here
+                          // and only here because this is a FUNCTION ENTRY: neither llm_strat_sim_step's Watcom prologue
+                          // nor our entry thunk reads incoming flags. The thunk is jumped to (tail), so it returns
+                          // straight to llm_strat_sim_step's caller, skipping the original body. Do not copy to a
             // mid-function splice. (Same note as sim_tick_detour / net_lockstep.cpp's time_tick_detour.)
         cmp  dword ptr [g_sim_step_promoted], 0
         jne  sim_step_promoted
@@ -15057,6 +15181,16 @@ extern "C" int MH_Harness_Init(void) {
         return 0;
     }
     load_config();
+    if (g_cfg.replay_terminal) {
+        if (g_cfg.order_mode != 2 || g_cfg.stop_step <= 0 || g_cfg.seed_step != 1 ||
+            g_cfg.seed_mode != 1 || g_cfg.replay_session_mode < 1 ||
+            g_cfg.replay_session_mode > 3 || g_cfg.gameover_stop != 0) {
+            append_line(g_log_path, "; REPLAY TERMINAL REFUSED reason=invalid-configuration\n");
+            log_flush();
+            ExitProcess(3);
+        }
+        g_replay_terminal.arm((uint32_t)g_cfg.stop_step);
+    }
     // mp:D29: configuration (1) arms spine-free. Refuse the keys that need a spine row BEFORE any
     // install reads them, so nothing below can act on one.
     if (!g_spine) config1_refuse_spine_keys();
@@ -15506,6 +15640,13 @@ extern "C" int MH_Harness_Init(void) {
             }
             order_replay_load();
             clock_load();
+            if (g_replay_terminal.enabled() &&
+                (!g_clock_trk || g_clock_n < g_replay_terminal.expected)) {
+                append_line(g_log_path, "; REPLAY TERMINAL REFUSED reason=short-clock-track\n");
+                log_flush();
+                ExitProcess(3);
+            }
+            if (g_clock_trk && g_cfg.replay_session_mode == 3) g_tick_mode = 3;
         }
         const bool native_phase = mh::hook::promoted_owner_of(
                                       mh::hook::point_target(mh::hook::point::sim_step_post_ai)) != nullptr ||
@@ -15735,7 +15876,13 @@ extern "C" int MH_Harness_RebindSimTick(void *ours) {
 // no-op in every run the harness never armed (no `[harness] enable=1`), so both paths stay
 // byte-equivalent per config. One call per sim_tick invocation, exactly like the detour.
 extern "C" void MH_Harness_OnSimTick(void) {
-    if (g_tick_tramp) on_sim_tick();
+    if (!g_tick_tramp) return;
+    if (g_tick_mode >= 0 && g_active) {
+        append_line(g_log_path, "; replay REFUSED: direct promoted frame bypasses the native tick clock scope\n");
+        log_flush();
+        ExitProcess(3);
+    }
+    on_sim_tick();
 }
 
 // F5J: the sim-step fence -- the contract and the reasoning are in mh/include/mh_harness_export.h.
@@ -15810,6 +15957,7 @@ extern "C" int MH_Harness_RecordFailoverCleanup(int phase, int local_id, int rem
 //                the imported world (g_ws_rehash) instead of logging the replaced world's.
 extern "C" void MH_Harness_OnWorldSync(int what, unsigned step, int arg, const void *blob, unsigned len) {
     if (what == 2) g_match_axis_valid = false;
+    if (what == 2) g_replay_terminal.refuse("world-axis-change");
     if (what == 2) capture_close_world_import(step); // Successful import only; before the harness rewind.
     if (!g_active) return;
     char line[256];
@@ -15860,6 +16008,7 @@ extern "C" int MH_Harness_WantsWallclockPin(void) {
 // unharnessed process answers no).
 extern "C" void MH_Harness_OnPresent(void) {
     InterlockedIncrement(&g_present_count); // mp:X3a: the hold watchdog's frame-path liveness counter
+    replay_terminal_present();              // body-return evidence, before journal/UI teardown can exit
     ui_journal_present();
     if (g_ptact == PTACT_PEND) ptact_enter(); // PT-CAP9-U4f: the tactical round trip, between frames
     else if (g_ptact == PTACT_IN) ptact_back();
@@ -15899,7 +16048,10 @@ extern "C" int MH_Harness_WantsPresentTick(void) {
     // and an arm that depends on another mechanism being armed is not armed, it is lucky --
     // the same reasoning the UI-journal clause above was written for.
     // mp:X3a: the held-sim heartbeat rides the present hook, so a run that can hold must install it.
-    return (ui_journal_armed() || g_cfg.boot_snapshot || g_cfg.snapshot_hold || g_cfg.path_tact) ? 1 : 0;
+    return (ui_journal_armed() || g_cfg.boot_snapshot || g_cfg.snapshot_hold || g_cfg.path_tact ||
+            g_cfg.replay_terminal)
+               ? 1
+               : 0;
 }
 
 #else // non-x86 build config: harness is inert (mh.exe is 32-bit; only Win32 is ever shipped)

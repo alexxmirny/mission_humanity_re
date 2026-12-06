@@ -73,8 +73,49 @@ inline bool is_os_handle_region(mh::state::region_id r) {
     return false;
 }
 
-// Complete scalar record arrays: packed dwords can resemble addresses without being pointers.
+// Complete scalar records and tables: packed dwords can resemble addresses without being pointers.
 inline constexpr mh::state::region_id POINTER_FREE_REGIONS[] = {
+    mh::state::RID_UNIT,
+    mh::state::RID_BUILDING,
+    mh::state::RID_RESOURCES,
+    // Complete generated CFG records: inline strings, dependency indices and numeric fields.
+    mh::state::RID_PROGRESS_00E162E4,
+    mh::state::RID_PROGRESS_00E5C0D8,
+    mh::state::RID_BUILDING_00E5C9E4,
+    mh::state::RID_UNIT_00E5F638,
+    // BNK asset metadata/byte offsets, not absolute process addresses.
+    mh::state::RID_SPRITE_META,
+    mh::state::RID_SPRITE_PIX_OFFSETS,
+    // Packed coordinates, directions, counts and trigonometric values.
+    mh::state::RID_STRAT_AI_TILE_SPIRAL_OFFSETS,
+    mh::state::RID_STRAT_MOVE_MICROSTEPS,
+    mh::state::RID_PATH,
+    mh::state::RID_MAP_BFS_QUEUE_REGIONSPLIT,
+    mh::state::RID_STRAT_BLDG_CELL_GRID,
+    mh::state::RID_STRAT_GROUP_ROUTE_STEPS,
+    mh::state::RID_STRAT_MOVE_DIR_TABLE,
+    mh::state::RID_STRAT_FACING_TRIG_TABLE,
+    mh::state::RID_STRAT_PATHTRACE_DIR_SPLIT_TABLE,
+    mh::state::RID_MAP_DIR_STEP_DELTAS,
+    mh::state::RID_STRAT_AI_EXPAND_SITE_X,
+    mh::state::RID_STRAT_AI_EXPAND_SITE_Y,
+    mh::state::RID_STRAT_AI_SPREAD_TILES,
+    mh::state::RID_STRAT_PATHTRACE_DIRS,
+    mh::state::RID_STRAT_PATHTRACE_DIR_MERGE_LUT,
+    // Unit indices are tokens, not addresses; coordinates remain packed scalar bytes.
+    mh::state::RID_STRAT_GROUP_MEMBERS,
+    mh::state::RID_STRAT_GROUP_MEMBER_TILE,
+    mh::state::RID_STRAT_PATHTRACE_POS,
+    mh::state::RID_SIGHT_AREA_7,
+    mh::state::RID_SIGHT_AREA_8,
+    mh::state::RID_SIGHT_AREA_9,
+    mh::state::RID_SIGHT_AREA_10,
+    mh::state::RID_TACT_FOV_DELTA_TABLE_72,
+    mh::state::RID_TACT_FOV_DELTA_TABLE_120,
+    mh::state::RID_TACT_FOV_DELTA_TABLE_360,
+    mh::state::RID_STRAT_MOVE_PATH_HEADING_SCALE_MID,
+    mh::state::RID_STRAT_ADVISOR_STAFF_THRESHOLD,
+    mh::state::RID_STRAT_AI_PATROL_WANDER_BOUNCES,
     mh::state::RID_STRAT_FX_ANIMS,
     mh::state::RID_ANIM,
 };

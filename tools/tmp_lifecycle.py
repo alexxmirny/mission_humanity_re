@@ -108,6 +108,18 @@ def cleanup_leases():
         yield
 
 
+def _overlaps(left, right):
+    if not (left.is_absolute() and right.is_absolute()):
+        return left == right or left.is_relative_to(right) or right.is_relative_to(left)
+    left_name = os.path.normcase(str(left)).rstrip("\\/")
+    right_name = os.path.normcase(str(right)).rstrip("\\/")
+    return (
+        left_name == right_name
+        or left_name.startswith(right_name + os.sep)
+        or right_name.startswith(left_name + os.sep)
+    )
+
+
 def apply_manifest(
     manifest: Path,
     approved_sha: str,
@@ -122,9 +134,24 @@ def apply_manifest(
     """Apply exactly the approved snapshot, preserving every required source before removal."""
     root = Path(os.path.abspath(root))
     receipt_dir = Path(os.path.abspath(receipt_dir))
-    if receipt_dir.is_relative_to(root) or receipt_dir.resolve().is_relative_to(root.resolve()):
-        raise ValueError("Cleanup evidence must be outside the deletion tree")
     rows = _load_manifest(manifest, approved_sha)
+    evidence = tool_paths.evidence_path("runs").parent
+    independent_evidence = (
+        evidence.is_relative_to(root)
+        and evidence.resolve() == evidence
+        and not any(
+            _overlaps(evidence, relative_path(root, row["path"]))
+            or _overlaps(evidence, relative_path(root, row["path"]).resolve())
+            for row in rows
+        )
+    )
+    if receipt_dir.is_relative_to(root) or receipt_dir.resolve().is_relative_to(root.resolve()):
+        if (
+            not independent_evidence
+            or not receipt_dir.is_relative_to(evidence)
+            or not receipt_dir.resolve().is_relative_to(evidence)
+        ):
+            raise ValueError("Cleanup evidence must be outside all deletion targets")
     if any(r["disposition"] == "DELETE_REVIEW" for r in rows) and not include_review:
         raise ValueError("Loss-aware review entries require explicit --include-review approval")
     receipt_dir.mkdir(parents=True, exist_ok=False)
@@ -238,7 +265,11 @@ def apply_manifest(
                     rel = keeper.relative_to(root).as_posix()
                 except ValueError:
                     rel = None
-                if rel is not None:
+                if rel is not None and not (
+                    independent_evidence
+                    and keeper.is_relative_to(evidence)
+                    and keeper.resolve() == keeper
+                ):
                     if rel not in preserved or not proof.get("requires_keeper_persistence"):
                         raise RuntimeError(f"Keeper is not independently preserved: {row['path']}")
                     keeper = Path(preserved[rel]["copy"])
@@ -407,9 +438,12 @@ def _check_unmanaged():
     hold_path = tool_paths.state_path("tmp_holds.json")
     holds = json.loads(hold_path.read_text()) if hold_path.exists() else {}
     unmanaged = []
+    evidence = tool_paths.evidence_path("runs").parent
     for path in root.iterdir():
         actual = snapshot(path, root)
         if path.name == "runs" and actual["kind"] == "dir":
+            continue
+        if path == evidence and actual["kind"] == "dir" and path.resolve() == path:
             continue
         hold = holds.get(path.name)
         if hold and metadata_matches(hold["identity"], actual, directory=actual["kind"] == "dir"):

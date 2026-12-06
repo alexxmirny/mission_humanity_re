@@ -12,6 +12,8 @@
 //! crash/<name>.marker    every `mh_crash_*.marker`(.ctx32) file swept from `logs\` (dist LA9) --
 //!                        stale ones from an earlier, undrained crash included, not just this run's
 //! minidump.dmp           only when the player ticked the box and a dump was written
+//! windows/application_events.json  matched Windows terminal-crash event fields
+//! windows/wer/<report-id>/...       correlated Report.wer and consented, budgeted dumps
 //! ```
 //!
 //! ## dist LA9: a session directory is not the report, the LOGS TREE is
@@ -362,6 +364,7 @@ pub struct Input<'a> {
     pub crash: Option<&'a Marker>,
     /// A dump already written by `crash::write_dump`, if the player asked for one.
     pub minidump: Option<&'a Path>,
+    pub include_windows_dumps: bool,
     pub launcher_log: Option<PathBuf>,
     /// dist RL4: the game's `mh_net.ini` -- in the config directory now (`cfgdir::ini_path`), not
     /// beside the exe. `None` falls back to `<game_dir>\mh_net.ini` (portable mode, and a report
@@ -447,6 +450,7 @@ pub struct OwnedInput {
     pub last_run: Option<Finished>,
     pub crash: Option<Marker>,
     pub minidump: Option<PathBuf>,
+    pub include_windows_dumps: bool,
     pub launcher_log: Option<PathBuf>,
     pub ini_path: Option<PathBuf>,
 }
@@ -462,6 +466,7 @@ impl OwnedInput {
             last_run: self.last_run.as_ref(),
             crash: self.crash.as_ref(),
             minidump: self.minidump.as_deref(),
+            include_windows_dumps: self.include_windows_dumps,
             launcher_log: self.launcher_log.clone(),
             ini_path: self.ini_path.clone(),
         }
@@ -669,6 +674,7 @@ fn build_with_progress(
                 &set.included(),
                 &set.dropped_records(),
                 &set.older_crashes,
+                &set.windows_metadata(),
             )
         };
         let desc_len = description.len() as u64;
@@ -742,6 +748,7 @@ fn meta_json(
     included: &[String],
     dropped: &[serde_json::Value],
     older_crashes: &[serde_json::Value],
+    windows_evidence: &serde_json::Value,
 ) -> String {
     // `exit_code` is the SIGNED i32 Windows hands a parent, which is what the collector's own
     // example shows (`-1073741819`). The hex spelling is the one a human searches for, so both are
@@ -790,6 +797,7 @@ fn meta_json(
         // mid-match), and any crash marker left out because it belongs to another match/run.
         "game_running": GAME_RUNNING.load(Ordering::Relaxed),
         "older_crashes": older_crashes,
+        "windows_evidence": windows_evidence,
     });
 
     // OPTIONAL, and its absence is meaningful: `print_drained_report` treats a report with no
@@ -1264,6 +1272,7 @@ enum Fate {
 enum Source {
     File(PathBuf),
     Text(String),
+    OpenFile(std::fs::File),
 }
 
 /// A cut tail, compressed: a one-entry zip whose entry is copied raw into the report.
@@ -1330,6 +1339,7 @@ struct Set {
     older_crashes: Vec<serde_json::Value>,
     /// dist RL14: the marker files that did go in (absolute paths), for `Built::markers`.
     markers: Vec<PathBuf>,
+    windows: serde_json::Value,
 }
 
 fn entry_cost(it: &Item) -> u64 {
@@ -1350,6 +1360,41 @@ fn live_size(it: &Item) -> u64 {
 }
 
 impl Set {
+    fn windows_metadata(&self) -> serde_json::Value {
+        let mut value = self.windows.clone();
+        value["included_files"] = serde_json::json!(self
+            .items
+            .iter()
+            .filter(|it| it.name.starts_with("windows/")
+                && it.staged.is_some()
+                && it.fate != Fate::Dropped)
+            .map(|it| &it.name)
+            .collect::<Vec<_>>());
+        value
+    }
+    fn add_windows(
+        &mut self,
+        mut windows: crate::windows_reports::Evidence,
+        scrub: &Scrub,
+    ) -> Vec<usize> {
+        self.windows = windows.summary();
+        let metadata = self.group(None, Mode::DropWhole, 0);
+        for (name, text) in windows.text.drain(..) {
+            self.text(
+                metadata,
+                &name,
+                text.lines().map(|line| scrub.line(line) + "\n").collect(),
+            );
+        }
+        let mut groups = vec![metadata];
+        for dump in windows.dumps.drain(..) {
+            let group = self.group(None, Mode::DropWhole, 0);
+            self.push(group, dump.name, Source::OpenFile(dump.file), Kind::Binary);
+            groups.push(group);
+        }
+        groups
+    }
+
     fn group(&mut self, dir: Option<String>, mode: Mode, bytes: u64) -> usize {
         self.groups.push(Group {
             dir,
@@ -2149,9 +2194,23 @@ fn collect(
     // are named in report.json (`older_crashes`) instead of being attached.
     let (crash_files, older) = split_crash_files(crash_files, facts);
     set.older_crashes = older;
+    let mut marker_file = None;
+    let mut marker_ambiguous = false;
     for p in crash_files {
         if p.extension().is_some_and(|e| e == "marker") {
             set.markers.push(p.clone());
+            if input.crash.is_some_and(|marker| {
+                std::fs::read_to_string(&p)
+                    .ok()
+                    .and_then(|text| Marker::parse(&text).ok())
+                    .as_ref()
+                    == Some(marker)
+            }) {
+                marker_ambiguous |= marker_file.is_some();
+                marker_file = p
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned());
+            }
         }
         let leaf = p
             .file_name()
@@ -2160,11 +2219,30 @@ fn collect(
             .to_string();
         set.file(fixed, &p, format!("crash/{leaf}"));
     }
+    if marker_ambiguous {
+        marker_file = None;
+    }
 
     let dump = set.group(None, Mode::DropWhole, 0);
     if let Some(dmp) = input.minidump {
         set.file(dump, dmp, "minidump.dmp".to_string());
     }
+    let exe = input.game_dir.map(|path| path.join(crate::paths::GAME_EXE));
+    let identity = crate::windows_reports::target(
+        logs_root,
+        exe.as_deref(),
+        input.crash,
+        input.last_run,
+        marker_file.as_deref(),
+        facts.is_some(),
+    );
+    let windows = crate::windows_reports::collect(
+        identity.as_ref(),
+        input.include_windows_dumps,
+        BODY_BUDGET,
+    );
+    let windows_groups = set.add_windows(windows, scrub);
+    set.windows["process"] = serde_json::to_value(identity).expect("serializable process identity");
     // The UI-freeze watchdog's dumps of the launcher itself (watchdog.rs), beside launcher.log --
     // only recent ones (an old freeze is not what a report filed today is about), newest
     // `DUMP_KEEP` of them (dist LA22: one dump per freeze).
@@ -2188,7 +2266,9 @@ fn collect(
 
     set.shed_order.extend(optional_groups.iter().rev());
     set.shed_order.extend(protected_groups.iter().rev());
-    set.shed_order.extend([loose, launcher, dump]);
+    set.shed_order.extend([loose, launcher]);
+    set.shed_order.extend(windows_groups);
+    set.shed_order.push(dump);
     set.shed_order.extend(reported_group);
     set
 }
@@ -2245,6 +2325,12 @@ fn stage(
                 zip.write_all(t.as_bytes())
                     .map_err(|e| format!("cannot write {} into the report: {e}", it.name))?;
                 t.len() as u64
+            }
+            (Source::OpenFile(file), _) => {
+                zip.start_file(it.name.as_str(), opts)
+                    .map_err(|e| format!("cannot start {} in the report: {e}", it.name))?;
+                std::io::copy(&mut &*file, &mut zip)
+                    .map_err(|e| format!("cannot write {} into the report: {e}", it.name))?
             }
             (Source::File(p), Kind::Text) => {
                 let text = read_scrubbed(p, scrub);
@@ -2892,6 +2978,7 @@ mod tests {
                 last_run: None,
                 crash: None,
                 minidump: None,
+                include_windows_dumps: false,
                 launcher_log: None,
                 ini_path: None,
             };
@@ -3048,6 +3135,50 @@ mod tests {
         out
     }
 
+    #[test]
+    fn local_full_memory_is_not_discovered_even_when_ordinary_memory_is_requested() {
+        let dir = fixture("local_full_memory_privacy");
+        let full = dir.join("diagnostics/full-memory/fixture_full.dmp");
+        let standard = dir.join("reports/fixture.dmp");
+        std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(standard.parent().unwrap()).unwrap();
+        let private = b"PRIVATE-FULL-MEMORY-CANARY-do-not-upload";
+        let ordinary = b"ordinary diagnostic attachment";
+        std::fs::write(&full, private).unwrap();
+        std::fs::write(&standard, ordinary).unwrap();
+        for include_memory in [false, true] {
+            let zip = dir.join(format!("privacy_{include_memory}.zip"));
+            let input = Input {
+                game_dir: Some(&dir),
+                logs_root: None,
+                session_dir: default_session_dir(Some(&dir.join("logs"))),
+                launcher_started_utc: None,
+                description: "diagnostic attachment privacy regression",
+                last_run: None,
+                crash: None,
+                minidump: include_memory.then_some(standard.as_path()),
+                include_windows_dumps: include_memory,
+                launcher_log: None,
+                ini_path: None,
+            };
+            build(&zip, &input).unwrap();
+            let entries = entries_of(&zip);
+            assert!(
+                entries.iter().all(|(name, body)| {
+                    !name.contains("fixture_full")
+                        && !body.windows(private.len()).any(|window| window == private)
+                }),
+                "local full-memory bytes must never ride with an ordinary report"
+            );
+            assert_eq!(
+                entries.iter().any(|(_, body)| body.as_slice() == ordinary),
+                include_memory,
+                "the standard attachment still follows the ordinary inclusion choice"
+            );
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     /// LA4's done_when, third clause: unzip the report and grep. `mh_key.txt` must not be an entry
     /// and the key's 64 hex digits must not appear in ANY entry -- which is the stronger statement,
     /// and the one that catches the `mh_net.log` route the clause does not mention.
@@ -3064,6 +3195,7 @@ mod tests {
             last_run: None,
             crash: None,
             minidump: None,
+            include_windows_dumps: false,
             launcher_log: None,
             ini_path: None,
         };
@@ -3186,6 +3318,7 @@ mod tests {
             last_run: None,
             crash: None,
             minidump: None,
+            include_windows_dumps: false,
             launcher_log: None,
             ini_path: None,
         };
@@ -3276,6 +3409,7 @@ mod tests {
         let finished = Finished {
             outcome: crate::launch::classify(0xC000_0005),
             seconds: 91.5,
+            process: None,
         };
         let input = Input {
             game_dir: Some(&dir),
@@ -3286,6 +3420,7 @@ mod tests {
             last_run: Some(&finished),
             crash: Some(&marker),
             minidump: None,
+            include_windows_dumps: false,
             launcher_log: None,
             ini_path: None,
         };
@@ -3380,6 +3515,7 @@ mod tests {
             last_run: None,
             crash: None,
             minidump: None,
+            include_windows_dumps: false,
             launcher_log: None,
             ini_path: None,
         };
@@ -3468,6 +3604,7 @@ mod tests {
             last_run: None,
             crash: None,
             minidump: None,
+            include_windows_dumps: false,
             launcher_log: None,
             ini_path: None,
         }
@@ -3947,6 +4084,7 @@ segment 0 step=1 kind=session_start seed=mh_rec_seed.bin scene=mh_rec_scene.bin
             last_run: None,
             crash: None,
             minidump: None,
+            include_windows_dumps: false,
             launcher_log: None,
             ini_path: None,
         };
@@ -4716,6 +4854,7 @@ segment 0 step=1 kind=session_start seed=mh_rec_seed.bin scene=mh_rec_scene.bin
             last_run: None,
             crash: None,
             minidump: None,
+            include_windows_dumps: false,
             launcher_log: None,
             ini_path: None,
         };
@@ -4758,6 +4897,7 @@ segment 0 step=1 kind=session_start seed=mh_rec_seed.bin scene=mh_rec_scene.bin
             last_run: None,
             crash: None,
             minidump: None,
+            include_windows_dumps: false,
             launcher_log: None,
             ini_path: None,
         };
@@ -5109,6 +5249,7 @@ mod rl14_tests {
             last_run: None,
             crash: None,
             minidump: None,
+            include_windows_dumps: false,
             ini_path: None,
             launcher_log: None,
         };
@@ -5161,6 +5302,7 @@ mod rl14_tests {
             last_run: None,
             crash: Some(&other),
             minidump: None,
+            include_windows_dumps: false,
             ini_path: None,
             launcher_log: None,
         };
@@ -5223,6 +5365,7 @@ mod rl14_tests {
             last_run: None,
             crash: Some(&later),
             minidump: None,
+            include_windows_dumps: false,
             ini_path: None,
             launcher_log: None,
         };
@@ -5242,5 +5385,175 @@ mod rl14_tests {
         assert_eq!(got, [pd1, s1], "only the picked match and its menu dir");
         assert!(built.entries.iter().any(|n| n == "crash/marker.txt"));
         let _ = std::fs::remove_dir_all(root);
+    }
+}
+
+#[cfg(test)]
+mod windows_evidence_tests {
+    use std::io::Read;
+
+    use super::*;
+
+    #[test]
+    fn windows_text_is_scrubbed_and_held_dump_is_streamed_whole_or_dropped_whole() {
+        let base = std::env::var_os("MH_TMP_WORK_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        let root = base.join(format!("wer-zip-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let key = "a".repeat(64);
+        let path = root.join("memory.dmp");
+        std::fs::write(&path, b"exact independent dump bytes").unwrap();
+        let evidence = crate::windows_reports::Evidence {
+            text: vec![(
+                "windows/wer/test/Report.wer".into(),
+                format!("AppName=Mission Humanity\nPrivate={key}\n"),
+            )],
+            dumps: vec![crate::windows_reports::Dump {
+                name: "windows/wer/test/memory.dmp".into(),
+                file: std::fs::File::open(path).unwrap(),
+            }],
+            status: vec![],
+        };
+        let mut set = Set::default();
+        let groups = set.add_windows(evidence, &Scrub::default());
+        // Exercise the actual binary staging, redaction and whole-group budget shedding.
+        set.shed_order.extend(groups.into_iter().rev());
+        let opts = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated);
+        let staging = root.join("stage.zip");
+        stage(
+            &mut set,
+            &staging,
+            opts,
+            &Scrub::default(),
+            BODY_BUDGET,
+            &Progress::default(),
+        )
+        .unwrap();
+        let output = root.join("report.zip");
+        let meta = set.windows_metadata().to_string();
+        write_final(&output, &staging, &set, &meta, opts).unwrap();
+        {
+            let mut zip = zip::ZipArchive::new(std::fs::File::open(&output).unwrap()).unwrap();
+            let mut text = String::new();
+            zip.by_name("windows/wer/test/Report.wer")
+                .unwrap()
+                .read_to_string(&mut text)
+                .unwrap();
+            assert!(!text.contains(&key));
+            assert!(text.contains("<redacted-64hex>"));
+            let mut dump = Vec::new();
+            zip.by_name("windows/wer/test/memory.dmp")
+                .unwrap()
+                .read_to_end(&mut dump)
+                .unwrap();
+            assert_eq!(dump, b"exact independent dump bytes");
+        }
+        assert_eq!(
+            set.windows_metadata()["included_files"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+        set.shed(1);
+        let meta = set.windows_metadata();
+        assert_eq!(
+            meta["included_files"],
+            serde_json::json!(["windows/wer/test/Report.wer"])
+        );
+        write_final(&output, &staging, &set, &meta.to_string(), opts).unwrap();
+        let mut zip = zip::ZipArchive::new(std::fs::File::open(&output).unwrap()).unwrap();
+        assert!(zip.by_name("windows/wer/test/memory.dmp").is_err());
+        assert!(set
+            .dropped_records()
+            .iter()
+            .any(|row| row["file"] == "windows/wer/test/memory.dmp"));
+        drop(zip);
+        drop(set);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod windows_generation_tests {
+    use super::*;
+
+    #[test]
+    fn selected_raw_marker_binds_native_generation_and_duplicate_sources_fail_closed() {
+        let base = std::env::var_os("MH_TMP_WORK_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        let root = base.join(format!("wer-generation-report-{}", std::process::id()));
+        let logs = root.join("logs");
+        let session = logs.join("2026-11-24T17-28-00Z_12345678_test_host");
+        let process_dir = "2026-11-24T17-27-57Z_menu_solo";
+        std::fs::create_dir_all(&session).unwrap();
+        std::fs::create_dir_all(logs.join(process_dir)).unwrap();
+        let exe = root.join("mh.exe");
+        std::fs::write(&exe, b"fixture").unwrap();
+        let mid = "0123456789abcdef0123456789abcdef";
+        std::fs::write(
+            session.join("session.json"),
+            serde_json::json!({
+                "match_id":mid,"process_dir":process_dir,"build":"fixture",
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let source = "mh_crash_generation_a.marker";
+        let raw =
+            format!("mh_crash=1\npid=42\ncode=c0000005\nwhen=20261124T172802Z\nmatch_id={mid}\n");
+        std::fs::write(logs.join(source), &raw).unwrap();
+        let when = crate::windows_reports::marker_time("20261124T172802Z").unwrap();
+        let original = crate::windows_reports::Process {
+            exe: std::fs::canonicalize(&exe).unwrap(),
+            pid: 42,
+            created: when - 50_000_000,
+            exited: when + 2_500_000,
+            exit_code: 0xc0000409,
+            marker_file: Some(source.into()),
+        };
+        original.persist(&logs).unwrap();
+        let newer = Finished {
+            outcome: crate::launch::classify(0xc0000409),
+            seconds: 2.0,
+            process: Some(crate::windows_reports::Process {
+                created: when + 5_000_000,
+                exited: when + 20_000_000,
+                marker_file: Some("mh_crash_generation_b.marker".into()),
+                ..original.clone()
+            }),
+        };
+        let input = Input {
+            game_dir: Some(&root),
+            logs_root: Some(logs.clone()),
+            session_dir: Some(session),
+            launcher_started_utc: None,
+            description: "older selected crash generation",
+            last_run: Some(&newer),
+            crash: None,
+            minidump: None,
+            include_windows_dumps: false,
+            launcher_log: None,
+            ini_path: None,
+        };
+        let built = build(&root.join("first.zip"), &input).unwrap();
+        let meta: serde_json::Value = serde_json::from_str(&built.meta).unwrap();
+        assert_eq!(
+            meta["windows_evidence"]["process"]["created"],
+            original.created
+        );
+        assert_eq!(meta["windows_evidence"]["process"]["marker_file"], source);
+        std::fs::write(logs.join("mh_crash_duplicate.marker"), raw).unwrap();
+        let duplicate = build(&root.join("ambiguous.zip"), &input).unwrap();
+        let meta: serde_json::Value = serde_json::from_str(&duplicate.meta).unwrap();
+        assert!(meta["windows_evidence"]["process"].is_null());
+        assert!(meta["windows_evidence"]["included_files"]
+            .as_array()
+            .unwrap()
+            .is_empty());
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

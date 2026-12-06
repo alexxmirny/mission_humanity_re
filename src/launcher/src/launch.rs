@@ -157,6 +157,7 @@ impl Drop for Proc {
 pub struct Finished {
     pub outcome: Outcome,
     pub seconds: f64,
+    pub process: Option<crate::windows_reports::Process>,
 }
 
 /// The game's own record of where it decided to put THIS run's logs: `run_context.cpp`'s
@@ -495,7 +496,16 @@ impl Session {
             raw as i32,
             outcome.describe()
         ));
-        Ok(Some(Finished { outcome, seconds }))
+        let handle = match &self.proc {
+            Proc::Std(child) => child.as_raw_handle() as HANDLE,
+            Proc::Raw { handle, .. } => *handle,
+        };
+        let process = crate::windows_reports::Process::capture(&self.exe, self.pid(), handle, raw);
+        Ok(Some(Finished {
+            outcome,
+            seconds,
+            process,
+        }))
     }
 }
 
@@ -633,5 +643,40 @@ mod tests {
         std::fs::write(dir.join("mh_run.txt"), "   \r\n").unwrap();
         assert_eq!(resolved_log_root(&dir), None, "whitespace-only breadcrumb");
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn poll_retains_real_child_identity_and_native_event_query_excludes_other_processes() {
+        let exe = std::env::current_exe().unwrap();
+        let mut child = Command::new(&exe)
+            .args(["--exact", "launch::tests::zero_is_a_normal_quit"])
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        child.wait().unwrap();
+        let mut session = Session {
+            proc: Proc::Std(child),
+            exe: exe.clone(),
+            started: Instant::now(),
+            elevated: None,
+        };
+        let finished = session.poll().unwrap().unwrap();
+        assert_eq!(finished.outcome, Outcome::Normal);
+        let process = finished.process.unwrap();
+        assert_eq!(process.pid, pid);
+        assert_eq!(process.exe, std::fs::canonicalize(exe).unwrap());
+        assert!(process.created > 0 && process.exited >= process.created);
+        assert_eq!(process.exit_code, 0);
+        let evidence = crate::windows_reports::collect(Some(&process), false, 1024);
+        assert!(evidence.text.is_empty());
+        assert!(evidence.dumps.is_empty());
+        assert!(
+            evidence
+                .status
+                .iter()
+                .any(|s| s.contains("no matching event observed")),
+            "{:?}",
+            evidence.status
+        );
     }
 }

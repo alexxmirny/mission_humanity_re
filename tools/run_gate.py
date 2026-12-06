@@ -57,6 +57,7 @@ import sys
 import threading
 import time
 
+import run_selftests
 import tmp_lifecycle
 import tmp_runs
 import tool_paths
@@ -371,6 +372,54 @@ def units(args):
             "cmd": [PY, os.path.join(REPO, "tools", "lint_repo.py"), "--jobs", str(args.cores)],
             "weight": args.cores,
             "timeout": 3600 if getattr(args, "release", False) else 900,
+        },
+        {
+            "name": "replay_scene",
+            "why": "full-only captured replay consumer guards",
+            "cmd": [PY, os.path.join(REPO, "tools", "scene_cleaner_fulltest.py")],
+            "weight": 1,
+            "timeout": 30,
+            "budget_s": 10,
+        },
+        {
+            "name": "replay_contract",
+            "why": "full-only captured replay consumer guards",
+            "cmd": [PY, os.path.join(REPO, "tools", "replay_contract_test.py")],
+            "weight": 1,
+            "timeout": 30,
+            "budget_s": 10,
+        },
+        {
+            "name": "replay_terminal",
+            "why": "full-only captured replay consumer guards",
+            "cmd": [PY, os.path.join(REPO, "tools", "replay_terminal_selftest.py")],
+            "weight": 1,
+            "timeout": 30,
+            "budget_s": 10,
+        },
+        {
+            "name": "replay_native_plain",
+            "why": "full-only scalar relocation and final returned-body guards",
+            "cmd": [
+                os.path.join(run_selftests.PLAIN_DIR, "libmh_selftest.exe"),
+                "worldtest",
+                "--replay-fidelity",
+            ],
+            "weight": 1,
+            "timeout": 30,
+            "budget_s": 10,
+        },
+        {
+            "name": "replay_native_asan",
+            "why": "full-only scalar relocation and final returned-body guards",
+            "cmd": [
+                os.path.join(run_selftests.ASAN_DIR, "libmh_selftest.exe"),
+                "worldtest",
+                "--replay-fidelity",
+            ],
+            "weight": 1,
+            "timeout": 30,
+            "budget_s": 10,
         },
     ]
     if getattr(args, "release", False):

@@ -1,4 +1,4 @@
-"""Persistent tool input/state/evidence locations, distinct from disposable run output."""
+"""Protected tool inputs/state and lifecycle-retained project evidence."""
 
 from __future__ import annotations
 
@@ -13,10 +13,13 @@ REPO = Path(__file__).resolve().parent.parent
 
 def _root(key, fallback, repo):
     configured = os.environ.get("MH_" + key, getattr(machine, key))
-    root = Path(configured) if configured else Path(repo) / "workdir" / fallback
+    fallback_root = Path(repo) / ("tmp" if key == "EVIDENCE_ROOT" else "workdir") / fallback
+    root = Path(configured) if configured else fallback_root
     root = Path(os.path.abspath(root))
     temporary = Path(os.path.abspath(Path(repo) / "tmp"))
-    if root.is_relative_to(temporary) or root.resolve().is_relative_to(temporary.resolve()):
+    if key != "EVIDENCE_ROOT" and (
+        root.is_relative_to(temporary) or root.resolve().is_relative_to(temporary.resolve())
+    ):
         raise ValueError(f"{key} must be outside disposable tmp")
     return root
 
@@ -31,6 +34,11 @@ def state_path(relative: str, *, repo=REPO) -> Path:
 
 def evidence_path(relative: str) -> Path:
     return relative_path(_root("EVIDENCE_ROOT", "evidence", REPO), relative)
+
+
+def reports_root() -> Path:
+    """Persistent collector downloads, independent of temporary run evidence."""
+    return _root("REPORTS_ROOT", "reports", REPO)
 
 
 def resolve_input(spec, *, repo=REPO) -> str:

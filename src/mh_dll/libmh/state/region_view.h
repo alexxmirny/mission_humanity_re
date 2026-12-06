@@ -492,6 +492,6 @@ inline constexpr uint32_t HASH_MANIFEST_FP = hash_manifest_fp();
 // under and every consumer refuses a mismatch. tools/lint_hash_epoch.py ties the value to the
 // watched files in tools/data/hash_input_epoch.json; tools/mp_analyze.py hash_input_epoch() is the
 // Python mirror (it parses this line).
-inline constexpr uint32_t HASH_INPUT_EPOCH = 2u;
+inline constexpr uint32_t HASH_INPUT_EPOCH = 3u;
 
 } // namespace mh::state

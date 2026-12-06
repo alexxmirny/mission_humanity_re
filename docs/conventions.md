@@ -211,20 +211,22 @@ automatically adopted or deleted.
 |Disposable output|`tmp/runs/<purpose>/<task-or-routine>/<UTC-unique-id>`|
 |Private measured/generator inputs|`workdir/tool_inputs`|
 |Mutable gate/UI histories and ownership records|`workdir/tool_state`|
-|Needed originals, evidence and report uploads|Machine-local private evidence root|
+|Needed originals and retained run evidence|`tmp/evidence`|
+|Persistent report uploads|`workdir/reports`|
 |Redistributable canonical fixtures/journals/baselines|Existing versioned locations|
 
 `tools/tool_paths.py` resolves `input:` and `evidence:` references in supported consumers.
-`MH_TOOL_INPUT_ROOT`, `MH_TOOL_STATE_ROOT` and `MH_EVIDENCE_ROOT` configure persistent roots;
-none may resolve inside `tmp`. A provenance string is not automatically an executable URI in
-every tool. Keep immutable fixture metadata historical; update live consumers and handoffs.
+`MH_TOOL_INPUT_ROOT`, `MH_TOOL_STATE_ROOT` and `MH_REPORTS_ROOT` configure persistent roots
+outside `tmp`. `MH_EVIDENCE_ROOT` defaults to this checkout's `tmp/evidence`, protected from
+ordinary cleanup. A provenance string is not automatically an executable URI in every tool.
+Keep immutable fixture metadata historical; update live consumers and handoffs.
 
 ```text
 python tools/tmp_lifecycle.py new --purpose research --task mp-U72
 # Use the emitted ID, MH_TMP_WORK_DIR and environment for the task's outputs.
 python tools/tmp_lifecycle.py register --id ID --path REQUIRED_FILE --role evidence
 python tools/tmp_lifecycle.py finish --id ID --verdict PASS
-python tools/tmp_lifecycle.py plan --out OUTSIDE_TMP/cleanup.jsonl
+python tools/tmp_lifecycle.py plan --out tmp/evidence/cleanup_plans/cleanup.jsonl
 # Use the emitted owner-plan path and its SHA, not the entries file's SHA.
 python tools/tmp_lifecycle.py apply --plan OWNER_PLAN --approved-sha OWNER_PLAN_SHA
 ```
@@ -245,14 +247,15 @@ Plans bind exact metadata/snapshot bytes, payload identities/hashes, verified ke
 registered consumers/holds. Apply rechecks under run locks and host leases; mutation or a new
 consumer invalidates authorization. Cleanup never follows reparse targets, never deletes outside
 `tmp`, defers unreviewed hardlinks/aliases, and prunes directories only when empty. Receipts and
-deletion journals live outside the removal tree. No TTL or file-age heuristic authorizes deletion.
+deletion journals may live in the configured evidence directory only when no manifest target
+overlaps that directory. No TTL or file-age heuristic authorizes deletion.
 
 Full/release gate preflight cleans disposable runs and requires 16 GiB free before build
 (`TMP_FULL_HEADROOM_BYTES`, based on retained release-growth evidence plus headroom).
 `--plan` is read-only; light/smoke runs do not auto-clean. Unknown legacy output stops preflight
 for an explicit decision. This is completion/on-demand/pre-full cleanup, not another service.
 
-`drain_reports.py` defaults to the private evidence store and serializes per-store updates.
+`drain_reports.py` defaults to `workdir/reports` and serializes per-store updates.
 An archived report ID requires keeper path, SHA and receipt; a discarded ID requires explicit
 approval. Neither `drained_at` nor a missing local ZIP alone prevents or authorizes re-fetching.
 Review retention when the task closes. Another local path is not disaster-recovery backup.

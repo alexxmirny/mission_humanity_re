@@ -15,16 +15,20 @@ mh_rec_seed. `--carriers` names saves under tools/uiscripts/saves/ ("" = the rep
 The first carrier is the row's own save (6-taalor-6-c), the others are other maps / planets.
 """
 
+import argparse
+import json
 import os
-import re
 import subprocess
 import sys
+
+import replay_contract
+import tmp_runs
+from replay_match_segment import parse_hash_file
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(HERE)
 SAVES = os.path.join(HERE, "uiscripts", "saves")
 DEFAULT_CARRIERS = ["", "5-kofu-c", "7-abigan-5", "ayy30"]
-IDENT = re.compile(r"IDENTICAL: state agrees at all (\d+) recorded hash checkpoint")
 
 
 def session_dir(run_dir):
@@ -40,80 +44,74 @@ def session_dir(run_dir):
     return None
 
 
-def checkpoints(sess):
-    p = os.path.join(sess, "mh_rec_hash.txt")
-    if not os.path.isfile(p):
-        return 0
-    with open(p, encoding="utf-8", errors="replace") as fh:
-        return sum(1 for ln in fh if ln.strip() and not ln.startswith(";"))
+def verdict(result, want_steps, checkpoint_steps, returncode=0):
+    """Structured FULL consumer: stdout cannot manufacture successful coverage."""
+    if returncode:
+        return False, "replay child exited %d" % returncode
+    why = replay_contract.full_result_refusal(result, want_steps, checkpoint_steps)
+    return why is None, why or "FULL: every captured clock, checkpoint and final body agrees"
 
 
-def verdict(text, want):
-    """-> (ok, one-line why) for one replay's stdout."""
-    m = IDENT.search(text)
-    if m and int(m.group(1)) >= want:
-        return True, "IDENTICAL at all %s checkpoint(s)" % m.group(1)
-    for key in ("DIVERGED", "REFUSED"):
-        for ln in text.splitlines():
-            if key in ln:
-                return False, ln.strip()[:240]
-    if m:
-        return False, "only %s of %d checkpoints were compared" % (m.group(1), want)
-    return False, "no verdict line (the replay did not finish)"
+def run(run_dir, carriers, dll="", harness_dll=""):
+    import replay_match_segment as replay
 
-
-def run(run_dir, carriers, dll=""):
     sess = session_dir(run_dir)
     if not sess:
-        print(
-            "check_report_replay: FAIL -- no recorded session (mh_rec_seed) at or after %s"
-            % run_dir
-        )
+        print("check_report_replay: FAIL -- no recorded session")
         return 1
-    want = checkpoints(sess)
-    if want < 2:
-        print(
-            "check_report_replay: FAIL -- %s holds %d state checkpoint(s); a replay of <2 judges nothing"
-            % (sess, want)
+    with tmp_runs.Run("check-report-replay", adjudicator=True) as owner:
+        root = str(owner.path / "scratch")
+        rec = replay.resolve(
+            sess, shipped=True, workdir=replay_contract.child_dir(root, "reference")
         )
-        return 1
-    bad = 0
-    print(
-        "check_report_replay: %s, %d field checkpoint(s), carriers: %s"
-        % (sess, want, ", ".join(c or "(default vehicle)" for c in carriers))
-    )
-    for c in carriers:
-        # --raw-fixups: import the dump's trailer exactly as RECORDED. The replay tool otherwise repairs OLD reports (clean_scene_fixups);
-        # this row judges the capture itself, so a capture that mistook data for pointers again must go red here
-        argv = [
-            sys.executable,
-            os.path.join(HERE, "replay_match_segment.py"),
-            sess,
-            "--shipped",
-            "--raw-fixups",
-        ]
-        if c:
-            path = os.path.join(SAVES, c + ".sav")
-            if not os.path.isfile(path):
-                print("  %-14s FAIL -- no such carrier save %s" % (c, path))
-                bad += 1
-                continue
-            argv += ["--carrier-save", path]
-        if dll:
-            argv += ["--dll", dll]
-        p = subprocess.run(argv, cwd=REPO, capture_output=True, text=True, errors="replace")
-        ok, why = verdict(p.stdout + p.stderr, want)
-        print("  %-14s %s  %s" % (c or "(default)", "ok  " if ok else "FAIL", why))
-        bad += 0 if ok else 1
-    print(
-        "check_report_replay: %s"
-        % (
-            "PASS -- the report replays identically on every carrier"
-            if not bad
-            else "FAIL -- %d carrier(s) differ from the field" % bad
-        )
-    )
-    return 1 if bad else 0
+        want_steps = replay.clock_steps(rec["files"]["clock"])
+        checkpoint_steps = sorted(rec["ref_steps"])
+        if len(checkpoint_steps) < 2:
+            raise replay_contract.Refusal(
+                "carrier comparison requires at least two original checkpoints"
+            )
+        bad = 0
+        for index, carrier in enumerate(carriers):
+            work = replay_contract.child_dir(root, "carrier_%d" % index)
+            result_path = os.path.join(work, "result.json")
+            argv = [
+                sys.executable,
+                os.path.join(HERE, "replay_match_segment.py"),
+                sess,
+                "--shipped",
+                "--raw-fixups",
+                "--result",
+                result_path,
+            ]
+            if carrier:
+                path = os.path.join(SAVES, carrier + ".sav")
+                if not os.path.isfile(path):
+                    print("  %s FAIL -- missing carrier save" % carrier)
+                    bad += 1
+                    continue
+                argv += ["--carrier-save", path]
+            if dll:
+                argv += ["--dll", dll]
+            if harness_dll:
+                argv += ["--harness-dll", harness_dll]
+            output_path = os.path.join(work, "stdout.txt")
+            with open(output_path, "x", encoding="utf-8") as output:
+                process = subprocess.run(
+                    argv, cwd=REPO, env=owner.child_env(), stdout=output, stderr=subprocess.STDOUT
+                )
+            result = None
+            try:
+                with open(result_path, encoding="utf-8") as stream:
+                    result = json.load(stream)
+            except (OSError, ValueError):
+                pass
+            ok, why = verdict(result, want_steps, checkpoint_steps, process.returncode)
+            print("  %s %s -- %s" % (carrier or "(default)", "ok" if ok else "FAIL", why))
+            bad += int(not ok)
+        owner.register(root, role="evidence")
+        owner.finish("PASS" if not bad else "FAIL")
+    print("check_report_replay: %s" % ("PASS" if not bad else "FAIL"))
+    return int(bool(bad))
 
 
 def selftest():
@@ -123,18 +121,46 @@ def selftest():
         if not cond:
             fails.append(what)
 
-    ok, _ = verdict(
-        "  IDENTICAL: state agrees at all 6 recorded hash checkpoint(s) (mh_rec_hash.txt)", 6
+    terminal = {key: 6 for key in ("expected", "entered", "completed", "HASH", "ENTRY", "clocks")}
+    terminal.update(v=1, reason="stop_step", boundary="present", hash_clock="0000000000000000")
+    fixture_lane = os.path.abspath("checker_fixture")
+    good = {
+        "schema": "replay-result-v1",
+        "scope": "FULL",
+        "verdict": "IDENTICAL",
+        "source_steps": 6,
+        "expected_steps": 6,
+        "replayed_steps": 6,
+        "clock_compared": 6,
+        "expected_checkpoints": [1, 3, 6],
+        "compared_checkpoints": [1, 3, 6],
+        "terminal_body": terminal,
+        "child_returncode": 0,
+        "reasons": [],
+        "admission": {
+            "schema": "replay-admission-receipt-v1",
+            "runtime_checked": True,
+            "lane": fixture_lane,
+            "absent": ["libmh.dll"],
+            "runtime_modules": [
+                os.path.join(fixture_lane, name)
+                for name in replay_contract.SHIPPING + ("mh.focus.exe", "mh_harness.dll")
+                if name != "mh_net.dll"
+            ],
+            "files": {
+                name: {"sha256": "0" * 64, "identity": {"kind": "file", "nlink": 1}}
+                for name in replay_contract.SHIPPING + ("mh.focus.exe", "mh_harness.dll")
+            },
+        },
+    }
+    ck(verdict(good, 6, [1, 3, 6])[0], "complete structured coverage passes")
+    ck(
+        not verdict(dict(good, compared_checkpoints=[1, 3]), 6, [1, 3, 6])[0],
+        "missing checkpoint fails",
     )
-    ck(ok, "an IDENTICAL line at the expected count passes")
-    ok, _ = verdict("  IDENTICAL: state agrees at all 3 recorded hash checkpoint(s)", 6)
-    ck(not ok, "fewer checkpoints than the field recorded fails")
-    ok, why = verdict("  DIVERGED at hash checkpoint match step 256 (state)", 6)
-    ck(not ok and "DIVERGED" in why, "a DIVERGED line fails and is quoted")
-    ok, why = verdict("  REFUSED: only 1 common step(s)", 6)
-    ck(not ok and "REFUSED" in why, "a REFUSED line fails and is quoted")
-    ok, _ = verdict("", 6)
-    ck(not ok, "no verdict fails")
+    ck(not verdict(dict(good, verdict="DIVERGED"), 6, [1, 3, 6])[0], "divergence fails")
+    ck(not verdict(dict(good, verdict="REFUSED"), 6, [1, 3, 6])[0], "refusal fails")
+    ck(not verdict(None, 6, [1, 3, 6])[0], "missing result fails")
     import tempfile
 
     with tempfile.TemporaryDirectory() as t:
@@ -148,13 +174,17 @@ def selftest():
         with open(os.path.join(sess, "mh_rec_seed.bin.gz"), "wb") as fh:
             fh.write(b"x")
         with open(os.path.join(sess, "mh_rec_hash.txt"), "w") as fh:
-            fh.write("; c\n1 AA\n256 BB\n; end\n")
+            fh.write("; c\n1 00000000000000AA\n256 00000000000000BB\n; end\n")
         ck(session_dir(menu) == sess, "the session folder after the menu dir is found")
         ck(
             session_dir(later) is None,
             "a later process's menu dir does not borrow an earlier session",
         )
-        ck(checkpoints(sess) == 2, "checkpoint lines are counted, comments are not")
+        with open(os.path.join(sess, "mh_rec_hash.txt"), encoding="utf-8") as stream:
+            ck(
+                len(parse_hash_file(stream.read())[1]) == 2,
+                "strict checkpoint parser excludes comments",
+            )
     for f in fails:
         print("  FAIL: " + f)
     print("check_report_replay selftest: %s" % ("PASS" if not fails else "%d FAILED" % len(fails)))
@@ -162,24 +192,22 @@ def selftest():
 
 
 def main(argv):
-    if "--selftest" in argv:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("run_dir", nargs="?")
+    parser.add_argument("--carriers", default=",".join(DEFAULT_CARRIERS))
+    parser.add_argument("--dll", default="")
+    parser.add_argument("--harness-dll", default="")
+    parser.add_argument("--selftest", action="store_true")
+    args = parser.parse_args(argv)
+    if args.selftest:
         return selftest()
-    carriers, dll, rest = DEFAULT_CARRIERS, "", []
-    i = 0
-    while i < len(argv):
-        if argv[i] == "--carriers":
-            carriers = argv[i + 1].split(",")
-            i += 2
-        elif argv[i] == "--dll":
-            dll = argv[i + 1]
-            i += 2
-        else:
-            rest.append(argv[i])
-            i += 1
-    if len(rest) != 1:
-        print(__doc__)
+    if not args.run_dir:
+        parser.error("a recorded process run directory is required")
+    try:
+        return run(args.run_dir, args.carriers.split(","), args.dll, args.harness_dll)
+    except replay_contract.Refusal as exc:
+        print("check_report_replay: REFUSED -- " + str(exc))
         return 2
-    return run(rest[0], carriers, dll)
 
 
 if __name__ == "__main__":

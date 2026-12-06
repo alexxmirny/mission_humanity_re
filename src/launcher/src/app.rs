@@ -245,6 +245,8 @@ pub struct Startup {
     pub report_to: Option<PathBuf>,
     pub description: String,
     pub with_minidump: bool,
+    /// This invocation only. Additional sensitive memory is saved outside all report inputs.
+    pub full_crash_memory: bool,
     pub exit_after_report: bool,
     /// dist RP1: the `--report-url`/`--report-ca`/`--report-pin` set, already resolved (and
     /// already failed, if it is going to). `None` means "use the collector compiled into this
@@ -1229,7 +1231,7 @@ impl App {
             .join(format!("{}_{}.dmp", stamp_for_file(), marker.pid));
         let dumped = {
             let _p = crate::watchdog::phase("game: crash dump of the game");
-            crash::write_dump(&marker, &marker_path, &dest)
+            crash::write_dump(&marker, &marker_path, &dest, crash::DumpProfile::Standard)
         };
         match dumped {
             Ok(_) => {
@@ -1237,6 +1239,32 @@ impl App {
                 self.include_dump = true;
             }
             Err(e) => log::line(format!("crash: {e}")),
+        }
+        if self.startup.full_crash_memory {
+            // Not under reports, logs or the WER stores. Never assign this path to `self.dump`:
+            // the ordinary minidump remains the only launcher-created report attachment.
+            let full_dest = self
+                .layout
+                .root
+                .join("diagnostics")
+                .join("full-memory")
+                .join(format!("{}_{}_full.dmp", stamp_for_file(), marker.pid));
+            let _p = crate::watchdog::phase("game: local-only full-memory crash dump");
+            match crash::write_dump(
+                &marker,
+                &marker_path,
+                &full_dest,
+                crash::DumpProfile::FullMemory,
+            ) {
+                Ok(bytes) => log::line(format!(
+                    "crash: FULL-MEMORY diagnostic saved LOCAL ONLY: {} ({bytes} bytes); not attached to reports",
+                    full_dest.display()
+                )),
+                Err(e) => {
+                    log::line(format!("crash: FULL-MEMORY diagnostic FAILED: {e}"));
+                    crate::set_exit_code(1);
+                }
+            }
         }
         // Release LAST, whatever happened. A game left blocked because the dump failed would look
         // to the player like the launcher hung the game -- which, at that point, it would have.
@@ -1260,13 +1288,20 @@ impl App {
         };
         match polled {
             Ok(None) => false,
-            Ok(Some(finished)) => {
+            Ok(Some(mut finished)) => {
                 let _p = crate::watchdog::phase("game-exit: drop session");
                 // dist LA10: read back where the game itself said its logs went, BEFORE dropping
                 // the session (its `exe` path is game_dir\mh.exe, and this is the one place that
                 // still has it) -- see `launch::resolved_log_root`'s doc comment for why every
                 // launch gets this line rather than only a crashed one.
                 let game_dir = session.exe.parent().map(Path::to_path_buf);
+                if let Some(process) = &mut finished.process {
+                    process.marker_file = self
+                        .channel
+                        .as_ref()
+                        .and_then(|channel| channel.marker_path().file_name())
+                        .map(|name| name.to_string_lossy().into_owned());
+                }
                 self.session = None;
                 self.presence = None;
                 self.channel = None;
@@ -1275,6 +1310,15 @@ impl App {
                     let _p = crate::watchdog::phase("game-exit: read log root");
                     // dist LA13: the breadcrumb is INSIDE the launcher-owned root now.
                     let log_root = self.layout.game_log_root(dir);
+                    if finished.outcome.is_crash() {
+                        if let Some(process) = &finished.process {
+                            if let Err(error) = process.persist(&log_root) {
+                                log::line(format!(
+                                    "windows evidence: cannot retain process identity: {error}"
+                                ));
+                            }
+                        }
+                    }
                     match launch::resolved_log_root(&log_root) {
                         Some(root) => log::line(format!("launch: game's log root -> {root}")),
                         None => log::line(format!(
@@ -1339,6 +1383,7 @@ impl App {
             last_run: self.last_run.clone(),
             crash: self.marker.clone(),
             minidump: dump,
+            include_windows_dumps: self.include_dump,
             launcher_log: log::path(),
             // RL4: the ini lives in the config directory now, not beside the exe.
             ini_path: self

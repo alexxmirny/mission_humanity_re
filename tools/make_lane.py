@@ -690,6 +690,9 @@ def main(argv=None, *, child_env=None):
         "tools/coverage.py, which needs the UNOPTIMISED build: a Release /O2+LTCG binary reports "
         "inlined-away bodies as 0%% covered, indistinguishable from never executed.",
     )
+    ap.add_argument(
+        "--module-dir", default="", help="explicit source directory for shim and runtime satellites"
+    )
     # DEFAULT since 2026-08-27: a lane runs RETAIL bytes. See --patched-exe for the opt-out and
     # I6b for why the default moved.
     ap.add_argument(
@@ -792,6 +795,21 @@ def main(argv=None, *, child_env=None):
                 % (sat, ", ".join(DEFAULT_SATELLITES) or "(none)")
             )
     args.stock_exe = not args.patched_exe
+    if args.module_dir:
+        args.module_dir = os.path.abspath(args.module_dir)
+        if not args.dll:
+            args.dll = os.path.join(args.module_dir, "mh.dll")
+        required = {"mh.dll": args.dll, "msvfw32.dll": os.path.join(args.module_dir, "msvfw32.dll")}
+        wanted = [name for name in DEFAULT_SATELLITES if name not in args.omit_satellite]
+        wanted += [
+            name
+            for name in args.satellite
+            if name not in wanted and name not in args.omit_satellite
+        ]
+        required.update((name, os.path.join(args.module_dir, name)) for name in wanted)
+        for name, source in required.items():
+            if not os.path.isfile(source):
+                ap.error("--module-dir missing %s: %s" % (name, source))
     if not args.dst:
         if not args.name:
             sys.exit("give --name (under --root) or --dst")
@@ -816,11 +834,15 @@ def main(argv=None, *, child_env=None):
             d = os.path.join(args.dst, sat)
             if not os.path.isfile(d):
                 continue
-            src = os.path.join(SATELLITE_SRC, sat)
+            src = os.path.join(args.module_dir or SATELLITE_SRC, sat)
             if not os.path.isfile(src):
                 sys.exit("no such satellite build output: %s" % src)
             shutil.copy2(src, d)
             print("  refreshed satellite: %s" % sat)
+        if args.module_dir and os.path.isfile(os.path.join(args.dst, "msvfw32.dll")):
+            shutil.copy2(
+                os.path.join(args.module_dir, "msvfw32.dll"), os.path.join(args.dst, "msvfw32.dll")
+            )
         return 0
 
     if not os.path.isdir(args.src):
@@ -834,6 +856,7 @@ def main(argv=None, *, child_env=None):
 
 
 def _provision(args, *, child_env=None):
+    shim = os.path.join(args.module_dir, "msvfw32.dll") if args.module_dir else SHIM
     if os.path.isdir(args.dst):
         # This deletes the previous run's logs too, and that is SAFE only because ui_test.py
         # archives a dead peer's text logs to tmp/ui_test/postmortem/ the moment it sees the death
@@ -851,10 +874,10 @@ def _provision(args, *, child_env=None):
             stock = os.path.join(args.src, "mh.exe")
             if not os.path.isfile(stock):
                 sys.exit("--stock-exe needs a stock mh.exe in %s" % args.src)
-            if not os.path.isfile(SHIM):
-                sys.exit("--stock-exe needs a built shim: %s (build msvfw32_shim)" % SHIM)
+            if not os.path.isfile(shim):
+                sys.exit("--stock-exe needs a built shim: %s (build msvfw32_shim)" % shim)
             shutil.copy2(stock, os.path.join(args.dst, name))
-            shutil.copy2(SHIM, os.path.join(args.dst, "msvfw32.dll"))
+            shutil.copy2(shim, os.path.join(args.dst, "msvfw32.dll"))
             print("  STOCK-EXE lane: retail mh.exe as %s + the msvfw32 shim" % name)
             continue
         if os.path.isfile(s):
@@ -888,7 +911,7 @@ def _provision(args, *, child_env=None):
     wanted = [s for s in DEFAULT_SATELLITES if s not in args.omit_satellite]
     wanted += [s for s in args.satellite if s not in wanted and s not in args.omit_satellite]
     for sat in wanted:
-        s = os.path.join(SATELLITE_SRC, sat)
+        s = os.path.join(args.module_dir or SATELLITE_SRC, sat)
         if not os.path.isfile(s):
             # FATAL, unlike the FETCHED wrappers above. A lane that wanted a satellite and did not
             # get one would run the ABSENT configuration while its operator believed it was
@@ -900,6 +923,8 @@ def _provision(args, *, child_env=None):
         # Printed, not silent: the absent arm is a CONFIGURATION, and a lane's own log should say
         # which one it is rather than leaving it to be inferred from a missing line.
         print("  satellite OMITTED (the absent arm): %s" % sat)
+    if args.module_dir and not args.stock_exe:
+        shutil.copy2(shim, os.path.join(args.dst, "msvfw32.dll"))
 
     packs = 0
     for name in sorted(os.listdir(args.src)):

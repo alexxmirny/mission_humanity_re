@@ -8,11 +8,11 @@ including empty queues. No count-only or clock-derived reconstruction is possibl
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 import gzip
-from pathlib import Path
 import re
 import struct
+from dataclasses import dataclass
+from pathlib import Path
 
 MAGIC = b"MHOR"
 VERSION = 2
@@ -185,6 +185,138 @@ def receipt_refusal(text, steps):
             steps,
         )
     return None
+
+
+_TERMINAL_PREFIX = "; REPLAY TERMINAL"
+_TERMINAL_LINE = re.compile(
+    r"; REPLAY TERMINAL v=(?P<v>\d+) reason=(?P<reason>\w+) "
+    r"expected=(?P<expected>\d+) entered=(?P<entered>\d+) completed=(?P<completed>\d+) "
+    r"HASH=(?P<HASH>\d+) ENTRY=(?P<ENTRY>\d+) clocks=(?P<clocks>\d+) "
+    r"hash_clock=(?P<hash_clock>[0-9A-Fa-f]{16}) boundary=(?P<boundary>\w+)\n"
+)
+_TERMINAL_STEP = re.compile(rb"(\d+) [0-9A-Fa-f]{16} [0-9A-Fa-f]{16} [0-9A-Fa-f]{16}\r?\n")
+
+
+def _terminal_line_receipt(line, steps, final_clock_bits=None):
+    match = _TERMINAL_LINE.fullmatch(line)
+    if not match:
+        raise Error("malformed or refused replay terminal receipt")
+    result = match.groupdict()
+    for key in ("v", "expected", "entered", "completed", "HASH", "ENTRY", "clocks"):
+        result[key] = int(result[key])
+    if result["v"] != 1:
+        raise Error("unsupported replay terminal receipt version")
+    if result["reason"] != "stop_step" or result["boundary"] != "present":
+        raise Error("replay terminal receipt has the wrong completion boundary")
+    if steps <= 0 or any(
+        result[key] != steps
+        for key in ("expected", "entered", "completed", "HASH", "ENTRY", "clocks")
+    ):
+        raise Error(
+            "replay terminal receipt does not complete exactly %d bodies/phases/clocks" % steps
+        )
+    result["hash_clock"] = result["hash_clock"].upper()
+    if final_clock_bits is not None:
+        expected = str(final_clock_bits).upper()
+        if not re.fullmatch(r"[0-9A-F]{16}", expected):
+            raise Error("expected terminal clock must be exactly16 hexadecimal digits")
+        if result["hash_clock"] != expected:
+            raise Error("replay terminal receipt has the wrong final recorded clock")
+    return result
+
+
+def terminal_body_receipt(text, steps, *, final_clock_bits=None):
+    """Parse one complete body-return receipt; MHOR phase evidence remains a separate check."""
+    candidates = [
+        line for line in text.splitlines(keepends=True) if line.startswith(_TERMINAL_PREFIX)
+    ]
+    if not candidates:
+        raise Error("missing replay terminal body receipt")
+    if len(candidates) != 1:
+        raise Error("duplicate replay terminal body receipts")
+    # Native sink is binary and emits LF. Accept text callers that preserved CRLF too.
+    line = candidates[0].replace("\r\n", "\n")
+    return _terminal_line_receipt(line, steps, final_clock_bits)
+
+
+class TerminalCursor:
+    """Incrementally consume one process-owned log; retain incomplete lines across polls.
+
+    The strict UI waiter alone opts in. Ordinary mp_run.steps_done callers are untouched.
+    This also checks the actual contiguous numeric hash rows and the existing phase receipt,
+    rather than trusting self-reported terminal counts in isolation.
+    """
+
+    def __init__(self, path, steps, *, final_clock_bits=None):
+        self.path = Path(path)
+        self.steps = steps
+        self.final_clock_bits = final_clock_bits
+        self.offset = 0
+        self.pending = b""
+        self.identity = None
+        self.last_step = 0
+        self.phase = False
+        self.receipt = None
+
+    def _line(self, raw):
+        match = _TERMINAL_STEP.fullmatch(raw)
+        if match:
+            step = int(match.group(1))
+            if step != self.last_step + 1 or step > self.steps:
+                raise Error(
+                    "replay hash rows are duplicated, short-axis or beyond the requested prefix"
+                )
+            self.last_step = step
+            return
+        line = raw.decode("ascii", errors="replace").replace("\r\n", "\n")
+        if line.startswith("; order replay v2 FAILED:"):
+            raise Error(line.strip())
+        if line.startswith("; order replay v2:"):
+            refusal = receipt_refusal(line, self.steps)
+            if refusal:
+                raise Error(refusal)
+            if self.phase:
+                raise Error("duplicate MHOR v2 phase summaries")
+            self.phase = True
+        if line.startswith(_TERMINAL_PREFIX):
+            if self.receipt is not None:
+                raise Error("duplicate replay terminal body receipts")
+            self.receipt = _terminal_line_receipt(line, self.steps, self.final_clock_bits)
+
+    def poll(self):
+        import os
+
+        try:
+            stream = self.path.open("rb")
+        except FileNotFoundError:
+            if self.identity is not None:
+                raise Error("replay harness log disappeared") from None
+            return False
+        with stream:
+            stat = os.fstat(stream.fileno())
+            identity = stat.st_dev, stat.st_ino
+            if self.identity is not None and identity != self.identity:
+                raise Error("replay harness log was replaced")
+            if stat.st_size < self.offset:
+                raise Error("replay harness log was truncated")
+            self.identity = identity
+            stream.seek(self.offset)
+            while chunk := stream.read(65536):
+                self.offset += len(chunk)
+                lines = (self.pending + chunk).split(b"\n")
+                self.pending = lines.pop()
+                for line in lines:
+                    self._line(line + b"\n")
+                if len(self.pending) > 1024 * 1024:
+                    raise Error("replay harness log contains an oversized unterminated line")
+        return self.receipt is not None and self.phase and self.last_step == self.steps
+
+    def require_complete(self):
+        if not self.poll():
+            raise Error("incomplete replay terminal evidence")
+        if self.pending:
+            raise Error("unterminated native log tail")
+        return self.receipt
 
 
 def phase_counts(samples):

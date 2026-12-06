@@ -51,6 +51,7 @@ mod upload;
 mod version;
 mod watchdog;
 mod widgets;
+mod windows_reports;
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI32, Ordering};
@@ -101,6 +102,9 @@ usage: mh_launcher [options]
   --report <zip>        build a report zip here once any startup work has finished, then say where
   --description <text>  the report's description. REQUIRED for --report; an empty one is refused
   --with-minidump       include the memory snapshot in that report, when the run produced one
+  --full-crash-memory   additionally save ALL accessible game memory on a captured crash, LOCAL ONLY
+                        under <app-dir>\\diagnostics\\full-memory (may contain secrets; never attached
+                        to reports). This invocation only; ordinary minidump/report behavior is unchanged
   --exit-after-report   close the launcher once --report has written its zip
 
   --send <zip>          send this report to the collector and exit. Prints EXACTLY what would be
@@ -266,6 +270,7 @@ fn parse_args_from(argv: impl Iterator<Item = String>) -> Result<Option<Args>, S
             "--report" => args.startup.report_to = Some(PathBuf::from(value("--report")?)),
             "--description" => args.startup.description = value("--description")?,
             "--with-minidump" => args.startup.with_minidump = true,
+            "--full-crash-memory" => args.startup.full_crash_memory = true,
             "--exit-after-report" => args.startup.exit_after_report = true,
             "--send" => args.send = Some(PathBuf::from(value("--send")?)),
             "--send-outbox" => args.send_outbox = true,

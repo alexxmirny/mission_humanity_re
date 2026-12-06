@@ -4,15 +4,15 @@
  "version": 1,
  "steps": 5000,
  "provenance": {
-  "commit": "6a4e015db",
-  "recorded": "2026-11-10",
+  "commit": "0c32eff1b5e12ec868619b0a2813faf536a9e84b",
+  "recorded": "2026-12-06",
   "scenario_script": "sp_det.txt",
   "synth_seed": 20260911,
-  "host": "rc22 approved logical Move history/fixed patrol origin; dirty integrated ENv425 image, exact immutable six-module receipt tmp/rc22_followup/current_original_image_receipt.json; old constant QORD reference adjudicated separately; hosted reference, not independent native oracle",
+  "host": "current shipping-bound hosted; source identity F:\\repo\\rel022_build\\tmp\\runs\\fixture-e3-driver\\TL-REPORT-FULL-REPLAY\\20261206T032149_9a034ea81b62\\scratch\\source_identity.json",
   "peers": "single local peer plus one seated AI",
-  "run_dir": "tmp/rc22_followup/fixture_origin_migration/runs/libref-replay-v2/record",
-  "build": "0.0.0-dev+4768d8fd",
-  "stream_from_run": "tmp/rc22_followup/fixture_origin_migration/runs/libref-replay-v2/replay1"
+  "run_dir": "tmp/runs/fixture-e3-driver/TL-REPORT-FULL-REPLAY/20261206T032149_9a034ea81b62/scratch/libref-replay-v2/record/2026-12-06T03-23-05Z_menu_solo",
+  "build": "0.0.0-dev+0c32eff1",
+  "stream_from_run": "tmp/runs/fixture-e3-driver/TL-REPORT-FULL-REPLAY/20261206T032149_9a034ea81b62/scratch/libref-replay-v2/arm1/2026-12-06T03-23-29Z_menu_solo"
  },
  "replay_contract": {
   "flags": {
@@ -143,7 +143,7 @@
   ]
  },
  "step0": {
-  "world_content_hash": "574976B0ABEB7523",
+  "world_content_hash": "94941C6C4C372853",
   "world_schema_fp": "7EAA1059",
   "lockstep_combined": "0BAF90E178ABD3BB",
   "lockstep_state": "970540EBD0FDE046",
@@ -153,7 +153,7 @@
   "hash_sink_fp": "68AADCE3",
   "hash_manifest_fp": "95DC868F",
   "hash_slice_count": 66,
-  "hash_input_epoch": 2,
+  "hash_input_epoch": 3,
   "hash_kind": 1
  },
  "artifacts": {
@@ -165,9 +165,9 @@
   },
   "world": {
    "file": "world.bin.zz",
-   "raw_bytes": 15552082,
-   "zlib_bytes": 471561,
-   "sha256_raw": "dd286fe37c6ca8a085351d21cdc843ed4c933b86321a3514221f38d109557687"
+   "raw_bytes": 15435978,
+   "zlib_bytes": 457484,
+   "sha256_raw": "6e99bdb4a670338e1e7125de91fd08bd0a1c9f43115a389dc68b55d3d9fa255c"
   },
   "orders": {
    "file": "orders.bin.zz",
@@ -192,7 +192,7 @@
   "re_record": "THE FIRST -v2 RECORDING (2026-09-30, at cc88345c), made for the standalone engine, which replays at a whole-millisecond fixed step. The v1 set ran fixed_step=0 with the pinned wall clock, so its clock track was the pin's ~16.667 ms cadence in two segments. This set runs the loop the engine runs: [harness] fixed_step=1 plus [net] sim_step_ms=20 and rig_fixed_step_loop=1 (sim_tick's mode-3 loop in single-player, one step per frame, delta = SIM_STEP_INTERVAL exactly). Every other flag is the v1 set's own (record_flags / live_contract, plus the soak knobs the v1 runs carried). MEASURED: the clock track is track[0] = 0.02 (0x3F947AE147AE147B) and track[i] = track[i-1] + 0.02 for all 4999 i. The [net] keys are in the contract's `net` and `fixture_replay replay` passes them back. verify PASSES fail-closed with no marks: 61 of 63 regions identical across all 5000 steps; the residue is order_queue + order_queue_count at 10 instants spaced 500 steps (10 s of game time), +0 steps to re-converge. counts-guard: 10 mid-step arrivals, 0 of them 0 -> n; that run's orders and clock are byte-identical to the committed pair. worldtest: 13 checks, 1 failure -- the pre-existing slice-41 (order_queue) arm-A failure the v1 blob shows too.",
   "counts_guard": {
    "checked": true,
-   "source_run": "tmp/rc22_followup/fixture_origin_migration/runs/libref-replay-v2/record",
+   "source_run": "tmp/runs/fixture-e3-driver/TL-REPORT-FULL-REPLAY/20261206T032149_9a034ea81b62/scratch/libref-replay-v2/record/2026-12-06T03-23-05Z_menu_solo",
    "source_orders_sha256": "30e7ab4d034d143b8e32c1b393cd57fa86738e22a63aba9bc63d517ba03ea909",
    "steps_measured": 5000,
    "phase_samples": {

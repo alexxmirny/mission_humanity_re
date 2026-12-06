@@ -305,6 +305,12 @@ fn match_table(ui: &mut Ui, rows: &[MatchRow], chosen: &str) -> Option<String> {
 // ---- what goes in --------------------------------------------------------------------------------
 
 fn what_goes_in(app: &mut App, ui: &mut Ui) {
+    let mut has_crash = app.dump.is_some()
+        || app.marker.is_some()
+        || app
+            .last_run
+            .as_ref()
+            .is_some_and(|run| run.outcome.is_crash());
     widgets::group_header(ui, tr("report.what_goes_in"));
     if let Some(f) = app.last_run.as_ref() {
         ui.label(
@@ -349,6 +355,7 @@ fn what_goes_in(app: &mut App, ui: &mut Ui) {
             report::markers_for_session(&root, dir)
         };
         for m in markers {
+            has_crash = true;
             ui.label(
                 RichText::new(trf(
                     "report.crash_marker",
@@ -368,18 +375,11 @@ fn what_goes_in(app: &mut App, ui: &mut Ui) {
     }
     widgets::hint(ui, tr("report.scope_hint"));
     widgets::hint(ui, tr("report.key_hint"));
-    match app.dump.as_ref() {
-        Some(p) => {
-            let mb = std::fs::metadata(p).map(|m| m.len()).unwrap_or(0) as f64 / 1_048_576.0;
-            ui.checkbox(
-                &mut app.include_dump,
-                trf("report.include_dump", &[("mb", &format!("{mb:.1}"))]),
-            );
-            widgets::hint(ui, tr("report.dump_hint"));
-        }
-        None => {
-            widgets::hint(ui, tr("report.no_dump"));
-        }
+    if has_crash {
+        ui.checkbox(&mut app.include_dump, tr("report.include_snapshots"));
+        widgets::hint(ui, tr("report.dump_hint"));
+    } else {
+        widgets::hint(ui, tr("report.no_dump"));
     }
 }
 

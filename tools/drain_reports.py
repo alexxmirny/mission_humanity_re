@@ -88,7 +88,7 @@ REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(REPO, "tools"))
 import machine_config
 
-DEFAULT_OUT = str(tool_paths.evidence_path("reports"))
+DEFAULT_OUT = str(tool_paths.reports_root())
 MANIFEST_NAME = ".drain_manifest.json"
 REMOTE_ROOT_SPEC = "/"  # bare slash = the rrsync-configured root itself (see module docstring)
 # With the ADMIN-key fallback there is no rrsync forced command, so "/" is the VPS's filesystem
@@ -782,7 +782,7 @@ def main():
     ap.add_argument(
         "--out",
         default=DEFAULT_OUT,
-        help="private report store (default: configured evidence root / reports)",
+        help="persistent report store (default: workdir/reports; MH_REPORTS_ROOT overrides)",
     )
     ap.add_argument(
         "--local-source", help="drain from this local directory instead of the VPS (no ssh)"

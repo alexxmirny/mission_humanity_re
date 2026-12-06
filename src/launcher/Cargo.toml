@@ -150,6 +150,7 @@ windows-sys = { version = "0.61.2", features = [
     "Win32_Foundation",
     "Win32_Security",
     "Win32_System_Diagnostics_Debug",
+    "Win32_System_EventLog",
     # RES3: EnumDisplaySettingsW + the system DPI, for the Resolution row's list (settings/resolutions.rs).
     "Win32_Graphics_Gdi",
     "Win32_UI_HiDpi",

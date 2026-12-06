@@ -61,6 +61,7 @@
 #include "../mh_nettest/storage_policy_fixture.h"
 #include "participant_boundary.h"
 #include "state/host_api.h"
+#include "../mh_harness/replay_terminal.h"
 
 // ARM R (the RNG channels, tracker mp:R-rng-snapshot / refinement-plan X0) draws through the
 // TRANSLATED PRNG bodies rather than re-deriving the recurrence here, for the same reason
@@ -1749,6 +1750,231 @@ int arm_rng_stream(arena &a, uint32_t masks) {
     return bad;
 }
 
+int arm_scene_scalar_fixups() {
+    const int fails0 = g_fails;
+    arena     a;
+    if (!a.bind_blocks()) {
+        ck(false, "scene scalar: bind arena");
+        return 1;
+    }
+    a.fill(0);
+    empty_nav_pool();
+    constexpr size_t scalar_count = sizeof(POINTER_FREE_REGIONS) / sizeof(POINTER_FREE_REGIONS[0]);
+    int              scalar_blocks[scalar_count];
+    int              resource = -1;
+    for (size_t s = 0; s < scalar_count; ++s) {
+        scalar_blocks[s] = -1;
+        for (int i = 0; i < WORLD_SNAPSHOT_BLOCK_COUNT; ++i)
+            if (WORLD_SNAPSHOT_BLOCKS[i].rid == POINTER_FREE_REGIONS[s]) {
+                scalar_blocks[s] = i;
+                break;
+            }
+        ck(scalar_blocks[s] >= 0, "scene scalar: complete scalar array is carried");
+        if (scalar_blocks[s] < 0) return 1;
+        if (POINTER_FREE_REGIONS[s] == RID_RESOURCES) resource = scalar_blocks[s];
+    }
+    const int hs = fx_pick(false, -1);
+    const int hv = fx_pick(true, hs);
+    const int pt = fx_pick(false, hs);
+    ck(resource >= 0 && hs >= 0 && hv >= 0 && pt >= 0,
+       "scene scalar: resources and genuine pointer holders are carried");
+    if (resource < 0 || hs < 0 || hv < 0 || pt < 0) return 1;
+
+    const region_id rhs  = WORLD_SNAPSHOT_BLOCKS[hs].rid;
+    const region_id rhv  = WORLD_SNAPSHOT_BLOCKS[hv].rid;
+    const region_id rpt  = WORLD_SNAPSHOT_BLOCKS[pt].rid;
+    auto            setw = [](region_id r, uint32_t o, uint32_t v) { write_region_u32_at(r, o, v); };
+    auto            getw = [](region_id r, uint32_t o) {
+        uint32_t v = 0;
+        read_region_u32_at(r, o, &v);
+        return v;
+    };
+    constexpr uint32_t sender = 0x79000000u, receiver = 0x71000000u;
+    constexpr uint32_t private_base = 0x34000000u, stamp = 0x5EED0001u, size = 0x00400000u;
+    // Two little-endian 16-bit mineral quantities form each address-shaped dword.
+    constexpr uint32_t mineral0 = sender + 0x1234u;
+    constexpr uint32_t mineral1 = sender + 0x5678u;
+    for (region_id r : POINTER_FREE_REGIONS) setw(r, 0, mineral0);
+    setw(RID_RESOURCES, 65532, mineral1);
+    setw(rhs, 8, sender + 0x40u);       // genuine own-module REBASE
+    setw(rhs, 16, live_base(rpt) + 8u); // genuine carried-region pointer
+    setw(rhv, 0, private_base + 8u);    // genuine receiver-owned PRESERVE
+
+    addr_map *map = new addr_map;
+    map->clear();
+    const int mod = map->add_module("mh.dll", sender, stamp, size, true);
+    map->add_range(sender, size, AM_IMAGE, mod);
+    map->add_range(private_base, 0x1000, AM_PRIVATE);
+    map->finish();
+    const size_t cap  = capture_capacity();
+    uint8_t     *blob = static_cast<uint8_t *>(std::malloc(cap));
+    fixup_plan  *plan = new fixup_plan;
+    if (!blob) {
+        ck(false, "scene scalar: allocate capture and plan");
+        std::free(blob);
+        delete plan;
+        delete map;
+        return 1;
+    }
+    capture_params p;
+    p.step       = 1;
+    p.mask_flags = MASK_CTRL_GROUP | MASK_SOLDIER_ANIM | MASK_PLANETS_GFX;
+    p.map        = map;
+    lockstep_hash(p.mask_flags, &p.lockstep_combined, &p.lockstep_state);
+    size_t    got    = 0;
+    const int cap_rc = capture(blob, cap, &got, p);
+    ck(cap_rc == WORLD_OK, "scene scalar: capture");
+    if (cap_rc != WORLD_OK) {
+        std::free(blob);
+        delete plan;
+        delete map;
+        return 1;
+    }
+    for (int scalar : scalar_blocks)
+        ck(fx_entry(blob, scalar, 0) == 0, "scene scalar: no numeric or inline-data fixup");
+    ck(fx_entry(blob, resource, 65532) == 0, "scene scalar: resource tail remains numeric");
+    ck(fx_entry(blob, hs, 8) == FIXUP_REBASE && fx_entry(blob, hs, 16) == FIXUP_REGION &&
+           fx_entry(blob, hv, 0) == FIXUP_PRESERVE,
+       "scene scalar: genuine three pointer classes are captured");
+
+    fx_resolver_ctx ctx{receiver, stamp, size, true};
+    module_resolver resolver{&fx_resolve, &ctx};
+    const uint32_t  old_pointee_base = live_base(rpt), pointee_size = live_size(rpt);
+    uint8_t        *relocated = static_cast<uint8_t *>(std::malloc(pointee_size));
+    if (!relocated) {
+        ck(false, "scene scalar: allocate relocated pointee");
+        std::free(blob);
+        delete plan;
+        delete map;
+        return 1;
+    }
+    std::memset(relocated, 0, pointee_size);
+    a.fill(0xCD);
+    rebase(rpt, static_cast<uint32_t>(reinterpret_cast<uintptr_t>(relocated)), pointee_size);
+    constexpr uint32_t preserved = 0x11335577u;
+    setw(rhv, 0, preserved);
+    const int prepare_rc = fixup_prepare(blob, got, *plan, &resolver);
+    ck(prepare_rc == WORLD_OK, "scene scalar: prepare at a different base");
+    if (prepare_rc == WORLD_OK) {
+        const int import_rc = import(blob, got);
+        ck(import_rc == WORLD_OK, "scene scalar: import");
+        if (import_rc == WORLD_OK) {
+            fixup_apply(*plan);
+            for (region_id r : POINTER_FREE_REGIONS)
+                ck(getw(r, 0) == mineral0, "scene scalar: recorded array survives cross-base import");
+            ck(getw(RID_RESOURCES, 65532) == mineral1, "scene scalar: recorded resource tail survives");
+            ck(getw(rhs, 8) == receiver + 0x40u && getw(rhs, 16) == live_base(rpt) + 8u &&
+                   getw(rhv, 0) == preserved,
+               "scene scalar: actual REGION REBASE and PRESERVE semantics survive");
+        }
+    }
+    bind(rpt, old_pointee_base, pointee_size);
+    std::free(relocated);
+
+    // Change one existing valid entry, recomputing its checksum, to reach the policy
+    // refusal rather than the independent integrity refusal. Each refusal is pre-write.
+    const uint8_t kinds[] = {FIXUP_REGION, FIXUP_REBASE, FIXUP_PRESERVE};
+    for (int scalar : scalar_blocks)
+        for (uint8_t kind : kinds) {
+            uint8_t *bad = dup_blob(blob, got);
+            if (!bad) {
+                ck(false, "scene scalar: allocate mutation");
+                continue;
+            }
+            size_t               trailer_len = 0;
+            uint8_t             *t           = const_cast<uint8_t *>(fx_trailer(bad, &trailer_len));
+            fixup_trailer_header th;
+            std::memcpy(&th, t, sizeof(th));
+            ck(th.entry_count != 0, "scene scalar: mutation has a real entry");
+            if (th.entry_count != 0) {
+                uint8_t    *ep = t + sizeof(th) + th.module_count * sizeof(fixup_module);
+                fixup_entry e{};
+                e.block  = static_cast<uint16_t>(scalar);
+                e.kind   = kind;
+                e.offset = 0;
+                if (kind == FIXUP_REGION) e.arg = static_cast<uint32_t>(rpt);
+                if (kind == FIXUP_REBASE) {
+                    e.module = 0;
+                    e.arg    = 0x40u;
+                }
+                std::memcpy(ep, &e, sizeof(e));
+                fx_refresh_checksum(bad);
+                const region_id rid    = WORLD_SNAPSHOT_BLOCKS[scalar].rid;
+                const uint32_t  before = getw(rid, 0);
+                ck(fixup_prepare(bad, got, *plan, &resolver) == WORLD_ERR_FIXUP &&
+                       getw(rid, 0) == before,
+                   "scene scalar: unsafe historical entry refuses before world write");
+            }
+            std::free(bad);
+        }
+    std::free(blob);
+    delete plan;
+    delete map;
+    printf("=== worldtest --resource-fixup: %d checks, %d failures ===\n", g_checks, g_fails);
+    return g_fails == fails0 ? 0 : 1;
+}
+void terminal_returned_step(mh::harness_terminal::tracker &t, uint32_t step) {
+    t.observe_clock(step, step, true, step);
+    t.enter(step);
+    t.leave(step);
+}
+
+int arm_replay_terminal() {
+    const int fails0 = g_fails;
+    using mh::harness_terminal::tracker;
+    tracker t;
+    ck(t.may_exit(false), "unarmed ordinary deferred exit remains unchanged");
+    t.arm(3);
+    terminal_returned_step(t, 1);
+    terminal_returned_step(t, 2);
+    t.observe_clock(3, 3, true, 3);
+    t.enter(3);
+    ck(!t.complete(3, 3, 3), "full HASH/ENTRY cannot substitute for final native return");
+    ck(!t.hold && !t.may_exit(true), "do not freeze or exit while last native body executes");
+    t.leave(3);
+    ck(t.complete(3, 3, 3), "final native return completes the recorded prefix");
+    ck(t.hold && !t.may_exit(true), "native return alone cannot exit before receipt is queued");
+    ck(!t.complete(3, 3, 2), "short final ENTRY remains incomplete after body return");
+    t.published(17);
+    ck(!t.may_exit(false), "bounded flush timeout is not ticket acknowledgement");
+    ck(t.ticket == 17 && t.may_exit(true), "acknowledged receipt permits deferred exit");
+    t.enter(4);
+    ck(t.failure && !t.complete(3, 3, 3) && !t.may_exit(true), "an unrecorded extra body is refused");
+
+    t.arm(1);
+    t.observe_clock(1, 9, true, 8);
+    t.enter(1);
+    t.leave(1);
+    ck(t.hold && !t.complete(1, 1, 1), "wrong clock cannot certify even a returned body");
+    t.published(18);
+    ck(!t.may_exit(true), "failed evidence never produces a successful exit");
+
+    t.arm(1);
+    t.observe_clock(1, 0, false, 0);
+    t.enter(1);
+    t.leave(1);
+    ck(!t.complete(1, 1, 1), "missing clock is not an implicit zero clock");
+
+    t.arm(2);
+    terminal_returned_step(t, 1);
+    t.observe_clock(2, 2, true, 2);
+    t.leave(2);
+    ck(!t.complete(2, 2, 2) && t.hold, "skipped or unmatched body remains incomplete and cannot run a tail");
+
+    t.arm(2);
+    terminal_returned_step(t, 1);
+    t.refuse("world-axis-change");
+    terminal_returned_step(t, 2);
+    ck(!t.complete(2, 2, 2), "an import/reset cannot later recover a successful certificate");
+
+    t.arm(2);
+    t.observe_clock(2, 2, true, 2);
+    t.enter(2);
+    t.leave(2);
+    ck(!t.complete(2, 2, 2), "short noncontiguous prefix is not count-complete");
+    std::printf("replay_terminal_selftest: %d failure(s)\n", g_fails);
+    return g_fails != fails0;
+}
 } // namespace
 
 int run_worldtest(int argc, char **argv);
@@ -1912,6 +2138,11 @@ static int run_blob_oracle(const char *path) {
 }
 
 int run_worldtest(int argc, char **argv) {
+    if (argc == 3 && std::strcmp(argv[2], "--replay-fidelity") == 0) {
+        const int scene    = arm_scene_scalar_fixups();
+        const int terminal = arm_replay_terminal();
+        return scene || terminal;
+    }
     for (int i = 1; i < argc; ++i)
         if (argv[i][0] != '-' && std::strcmp(argv[i], "worldtest") != 0)
             return run_blob_oracle(argv[i]);

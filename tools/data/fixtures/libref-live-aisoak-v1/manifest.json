@@ -4,15 +4,15 @@
  "version": 1,
  "steps": 5000,
  "provenance": {
-  "commit": "ef7934da972c31f3e4c98e16899dcd85e385d91f",
-  "recorded": "2026-11-10",
+  "commit": "0c32eff1b5e12ec868619b0a2813faf536a9e84b",
+  "recorded": "2026-12-06",
   "scenario_script": "sp_soak.txt",
   "synth_seed": 20260912,
-  "host": "rc21 finalF uncommitted ENv425 continuous flight/shared origin/physical lease; native retirement scope fixed: freshness is not route authority; original Native fullcampaign65unchangedregions+allclockchannels proven; actual fixture reference is shipping bound hosted, independent native oracle is separate; source receipt F:\\repo\\mh_decompile.rep\\tmp\\rc21_patrol\\fixtures_finalF_20261110\\source_receipt.json",
+  "host": "current shipping-bound hosted; source identity F:\\repo\\rel022_build\\tmp\\runs\\fixture-e3-driver\\TL-REPORT-FULL-REPLAY\\20261206T032149_9a034ea81b62\\scratch\\source_identity.json",
   "peers": "single local peer; eight AI slots",
-  "run_dir": "tmp/rc21_patrol/fixtures_finalF_20261110/runs/libref-live-aisoak-v1/record",
-  "build": "0.0.0-dev+ef7934da",
-  "stream_from_run": "tmp/rc21_patrol/fixtures_finalF_20261110/runs/libref-live-aisoak-v1/record"
+  "run_dir": "tmp/runs/fixture-e3-driver/TL-REPORT-FULL-REPLAY/20261206T032149_9a034ea81b62/scratch/libref-live-aisoak-v1/record/2026-12-06T03-27-06Z_menu_solo",
+  "build": "0.0.0-dev+0c32eff1",
+  "stream_from_run": "tmp/runs/fixture-e3-driver/TL-REPORT-FULL-REPLAY/20261206T032149_9a034ea81b62/scratch/libref-live-aisoak-v1/record/2026-12-06T03-27-06Z_menu_solo"
  },
  "compare": {
   "channel": "state",
@@ -87,7 +87,7 @@
   ]
  },
  "step0": {
-  "world_content_hash": "678595F6F7267D83",
+  "world_content_hash": "B44F7D98CBF5D144",
   "world_schema_fp": "7EAA1059",
   "lockstep_combined": "A1274067152C89FD",
   "lockstep_state": "4D7B32EFD7282736",
@@ -97,7 +97,7 @@
   "hash_sink_fp": "68AADCE3",
   "hash_manifest_fp": "95DC868F",
   "hash_slice_count": 66,
-  "hash_input_epoch": 2,
+  "hash_input_epoch": 3,
   "hash_kind": 1
  },
  "artifacts": {
@@ -109,9 +109,9 @@
   },
   "world": {
    "file": "world.bin.zz",
-   "raw_bytes": 15554146,
-   "zlib_bytes": 528513,
-   "sha256_raw": "8e2c0db186e6e104100e10ea5446f1249e4f95b4c54d60abf5745ae71fb6b5e1"
+   "raw_bytes": 15435770,
+   "zlib_bytes": 491836,
+   "sha256_raw": "66b37a58b7e74826a1446bfa7dfca3bb8ff5f440a06d26cad785f4e68e637563"
   },
   "hash_steps": {
    "file": "hash_steps.txt.zz",

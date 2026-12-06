@@ -929,6 +929,65 @@ fn the_report_lists_sessions_from_both_log_roots_without_duplicates() {
     let _ = std::fs::remove_dir_all(&f.root);
 }
 
+#[test]
+fn windows_only_crash_memory_consent_is_visible_and_operable_in_both_languages() {
+    for locale in Locale::ALL {
+        for historical in [false, true] {
+            i18n::set_locale(locale);
+            let tag = format!("wer_consent_{}_{historical}", locale.code());
+            let mut fixture = fixture(&tag, true);
+            let root = fixture.root.clone();
+            fixture.app.view = View::Report;
+            fixture.app.dump = None;
+            fixture.app.last_run = None;
+            if historical {
+                fixture.app.refresh_matches(true);
+                let session = fixture.app.chosen_session_dir().unwrap();
+                let logs = session.parent().unwrap();
+                let facts = crate::report::session_facts(logs, &session);
+                std::fs::write(
+                    logs.join("mh_crash_wer_consent.marker"),
+                    format!(
+                        "mh_crash=1\npid=42\nmatch_id={}\nwhen={}\n",
+                        facts.match_id, facts.start
+                    ),
+                )
+                .unwrap();
+            } else {
+                fixture.app.last_run = Some(crate::launch::Finished {
+                    outcome: crate::launch::Outcome::Crash(0xC000_0409),
+                    seconds: 2.0,
+                    process: None,
+                });
+            }
+            fixture.app.include_dump = false;
+            let review = std::env::var_os("MH_UI_REVIEW_DIR").map(PathBuf::from);
+            let mut h = if review.is_some() {
+                harness_wgpu(fixture.app)
+            } else {
+                harness(fixture.app)
+            };
+            h.run();
+            // Report's existing long evidence section is below the fold at800x600.
+            h.get_by_label(crate::i18n::tr("report.include_snapshots"))
+                .scroll_to_me();
+            h.run();
+            let checkbox = h.get_by_label(crate::i18n::tr("report.include_snapshots"));
+            assert!(checkbox.rect().min.y >= 0.0 && checkbox.rect().max.y <= 600.0);
+            checkbox.click();
+            h.run();
+            assert!(h.state().include_dump);
+            if let Some(dir) = review {
+                std::fs::create_dir_all(&dir).unwrap();
+                save(&mut h, &dir, &format!("report_windows_{tag}"));
+            }
+            drop(h);
+            let _ = std::fs::remove_dir_all(root);
+        }
+    }
+    i18n::set_locale(Locale::En);
+}
+
 // ---- screenshots (opt-in) ------------------------------------------------------------------------
 
 fn save(h: &mut Harness<'_, App>, dir: &Path, name: &str) {
@@ -996,6 +1055,7 @@ fn review_screenshots() {
             a.last_run = Some(crate::launch::Finished {
                 outcome: crate::launch::Outcome::Crash(0xC000_0005),
                 seconds: 412.0,
+                process: None,
             });
         });
         for tab in ["display", "gameplay", "multiplayer", "updates"] {

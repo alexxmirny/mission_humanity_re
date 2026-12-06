@@ -417,7 +417,7 @@
 "report.game_running" = "The game is still running: the report will end where its logs end now."
 "report.scope_hint" = "Every process and match folder since this launcher started (or the newest handful), plus the crash markers that belong to the match you picked."
 "report.key_hint" = "Your multiplayer key never goes in: mh_key.txt is left out, and any key printed into a log is blanked."
-"report.include_dump" = "Include the memory snapshot ({mb} MB)"
+"report.include_snapshots" = "Include available memory snapshots (launcher and Windows)"
 "report.dump_hint" = "The stacks, the loaded modules and the game's data at the moment it faulted. It turns \"it crashed\" into a line of code."
 "report.no_dump" = "no memory snapshot for this run"
 "report.build" = "Build the report"

@@ -51,17 +51,18 @@ int MH_Harness_Init(void);
 // detour still runs on_sim_tick (the fixed-timestep pin, the temporal event) and then jumps to `ours`
 // rather than to the stolen-prologue trampoline.
 //
-// `ours` must be an entry thunk with llm_strat_sim_tick's own calling convention -- it is jumped to,
-// not called, so it returns straight to sim_tick's caller. Pass nullptr to leave the original in place.
+// `ours` must use llm_strat_sim_tick's own no-argument calling convention. Ordinary runs tail-jump
+// to it; clock-owned replay calls it so the carrier's frame mode can be restored after its return.
 // Returns 1 if the rebind took, 0 if the harness is not armed in this process (no `[harness]
 // enable=1`), in which case nobody owns the entry and an ordinary entry install is the correct route.
 int MH_Harness_RebindSimTick(void *ours);
 
-// LT1F (2026-09-02): the C6 chain hook for the translated frame spine. Runs on_sim_tick (the
-// fixed-timestep pin, TEV_SIMTICK) exactly as the sim_tick entry detour would -- and ONLY when
-// that detour armed this run (no `[harness] enable=1` -> no-op), so a direct-calling frame body stays
-// byte-equivalent to the entry path in every configuration. Handed to mh::sim's frame unit as a
-// pointer by net_lockstep.cpp's install (a reimpl TU includes no seams header).
+// LT1F (2026-09-02): the pre-tick C6 chain hook for the translated frame spine. Runs on_sim_tick
+// (fixed-timestep pin, TEV_SIMTICK) only when the native entry detour armed this run.
+// This before-only callback cannot span a recorded MP tick's mode scope; an active clock-owned
+// MP replay refuses this direct-frame route rather than leaking MP liveness into frame pacing.
+// Ordinary instrumentation is unchanged. Handed to mh::sim's frame unit as a pointer by
+// net_lockstep.cpp's install (a reimpl TU includes no seams header).
 void MH_Harness_OnSimTick(void);
 
 // LIB-TRANS-P (2026-09-02): nonzero iff this run's harness config will arm the deterministic

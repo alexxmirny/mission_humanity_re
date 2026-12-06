@@ -1,6 +1,6 @@
 {
  "_what": "tooling TL-GATE8: the code that decides which BYTES reach the per-step state hash for an unchanged world, and the sha256 of each piece at the last HASH_INPUT_EPOCH decision. tools/lint_hash_epoch.py reds when a piece changes without a decision (bump, or --neutral). Spans are `// HASH-INPUT BEGIN/END <id>` markers in the source; `span: null` watches the whole file.",
- "epoch": 2,
+ "epoch": 3,
  "header": "src/mh_dll/libmh/state/region_view.h",
  "watched": [
   {
@@ -8,7 +8,7 @@
    "path": "src/mh_dll/libmh/state/region_view.h",
    "span": null,
    "reason": "the per-slice emit views (units/tile_objects/rng/soldiers/planets/order_queue masks and reorders), the emit_slice dispatch and hash_slice's mask arms -- and the epoch constant itself",
-   "sha256": "e2b95d3b2bf2a6e5ce27e9f7baff89abc80e7e7d2ea621de6e173ce96fe2269e"
+   "sha256": "8c6cb4a9699df81619df985f4a190a268bd95bdfdb07df3926cc06ab671857fe"
   },
   {
    "id": "state_sink",
@@ -57,7 +57,7 @@
    "path": "src/mh_dll/mh_harness/harness.cpp",
    "span": "harness_order_replay_inject",
    "reason": "the replay injector writes QUEUE + COUNT into hashed regions before the hash",
-   "sha256": "23b59d949cd339e194cfd9ea0a868488d65c5e29b97778c006b02abd265184b2"
+   "sha256": "4ce8a1f44e2278de4d3108b2f05f96d7c5d36675dbb954b105dfb0a90322c2cb"
   },
   {
    "id": "libref_prehash_writes",
@@ -322,6 +322,16 @@
     "harness_on_sim_step_prehash"
    ],
    "reason": "Observe-only minority cleanup certification adds a depth-counted RAII guard writing only private harness bookkeeping; the watched diff changes no world writes, hash inputs, region masks or hash order. RELEASE14 det, campaign/tutorial ABC and fixed-step oracles pass unchanged. Retain HASH_INPUT_EPOCH=2 and stamped artifacts."
+  },
+  {
+   "epoch": 3,
+   "kind": "bump",
+   "date": "2026-12-05",
+   "changed": [
+    "region_view",
+    "harness_order_replay_inject"
+   ],
+   "reason": "E3: publish admitted MHOR HASH active records to the non-owned stock-shaped canonical queue mirror after live injection; do not repeat stateful gathering, clear tails, mask state, or change native dispatch input. Re-capture stamped fixtures and journal oracles under the corrected input contract."
   }
  ]
 }

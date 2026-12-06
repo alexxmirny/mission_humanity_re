@@ -100,7 +100,9 @@ _DEFAULTS = {
     # Empty values select <repo>/workdir/tool_{inputs,state}; explicit overrides may be shared.
     "TOOL_INPUT_ROOT": "",
     "TOOL_STATE_ROOT": "",
-    "EVIDENCE_ROOT": str(Path.home() / ".omp" / "evidence" / "mh_decompile"),
+    "EVIDENCE_ROOT": str(_HERE.parent / "tmp" / "evidence"),
+    # Collector uploads remain persistent and independent of retained run evidence.
+    "REPORTS_ROOT": "",
     # RELEASE24 observed 11.72 GiB volume growth; 16 GiB includes roughly 30% headroom.
     "TMP_FULL_HEADROOM_BYTES": 16 * 1024**3,
     # --- host-global lock dir ------------------------------------------------------------

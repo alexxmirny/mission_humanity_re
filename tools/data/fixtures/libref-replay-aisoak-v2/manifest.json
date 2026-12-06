@@ -4,15 +4,15 @@
  "version": 1,
  "steps": 5000,
  "provenance": {
-  "commit": "ef7934da972c31f3e4c98e16899dcd85e385d91f",
-  "recorded": "2026-11-10",
+  "commit": "0c32eff1b5e12ec868619b0a2813faf536a9e84b",
+  "recorded": "2026-12-06",
   "scenario_script": "sp_soak.txt",
   "synth_seed": 20260912,
-  "host": "rc21 finalF uncommitted ENv425 continuous flight/shared origin/physical lease; native retirement scope fixed: freshness is not route authority; original Native fullcampaign65unchangedregions+allclockchannels proven; actual fixture reference is shipping bound hosted, independent native oracle is separate; source receipt F:\\repo\\mh_decompile.rep\\tmp\\rc21_patrol\\fixtures_finalF_20261110\\source_receipt.json",
+  "host": "current shipping-bound hosted; source identity F:\\repo\\rel022_build\\tmp\\runs\\fixture-e3-driver\\TL-REPORT-FULL-REPLAY\\20261206T032149_9a034ea81b62\\scratch\\source_identity.json",
   "peers": "single local peer; eight AI slots",
-  "run_dir": "tmp/rc21_patrol/fixtures_finalF_20261110/runs/libref-replay-aisoak-v2/record",
-  "build": "0.0.0-dev+ef7934da",
-  "stream_from_run": "tmp/rc21_patrol/fixtures_finalF_20261110/runs/libref-replay-aisoak-v2/replay1"
+  "run_dir": "tmp/runs/fixture-e3-driver/TL-REPORT-FULL-REPLAY/20261206T032149_9a034ea81b62/scratch/libref-replay-aisoak-v2/record/2026-12-06T03-25-41Z_menu_solo",
+  "build": "0.0.0-dev+0c32eff1",
+  "stream_from_run": "tmp/runs/fixture-e3-driver/TL-REPORT-FULL-REPLAY/20261206T032149_9a034ea81b62/scratch/libref-replay-aisoak-v2/arm1/2026-12-06T03-26-10Z_menu_solo"
  },
  "replay_contract": {
   "flags": {
@@ -146,7 +146,7 @@
   ]
  },
  "step0": {
-  "world_content_hash": "7B9746E0BE640344",
+  "world_content_hash": "4125AA22898032D7",
   "world_schema_fp": "7EAA1059",
   "lockstep_combined": "B562A86C2137B0DF",
   "lockstep_state": "FE3668A5B76C11BA",
@@ -156,7 +156,7 @@
   "hash_sink_fp": "68AADCE3",
   "hash_manifest_fp": "95DC868F",
   "hash_slice_count": 66,
-  "hash_input_epoch": 2,
+  "hash_input_epoch": 3,
   "hash_kind": 1
  },
  "artifacts": {
@@ -168,9 +168,9 @@
   },
   "world": {
    "file": "world.bin.zz",
-   "raw_bytes": 15547026,
-   "zlib_bytes": 526788,
-   "sha256_raw": "ca8ad56bc1f17d863c2d971d742ee6bbb49a605b6fa52d577997241dfa7d44a7"
+   "raw_bytes": 15445610,
+   "zlib_bytes": 492093,
+   "sha256_raw": "1f1c2ae66eb0e469c777c11c8929f25229da5a8b2de8e154b2695d2b3b5eb348"
   },
   "orders": {
    "file": "orders.bin.zz",
@@ -195,7 +195,7 @@
   "re_record": "THE FIRST -v2 RECORDING (2026-09-30, at cc88345c), made for the standalone engine, which replays at a whole-millisecond fixed step. The v1 set ran fixed_step=0 with the pinned wall clock, so its clock track was the pin's ~16.667 ms cadence in two segments. This set runs the loop the engine runs: [harness] fixed_step=1 plus [net] sim_step_ms=20 and rig_fixed_step_loop=1 (sim_tick's mode-3 loop in single-player, one step per frame, delta = SIM_STEP_INTERVAL exactly). Every other flag is the v1 set's own (record_flags / live_contract, plus the soak knobs the v1 runs carried). MEASURED: the clock track is track[0] = 0.02 (0x3F947AE147AE147B) and track[i] = track[i-1] + 0.02 for all 4999 i. The [net] keys are in the contract's `net` and `fixture_replay replay` passes them back. verify PASSES fail-closed with no marks: 61 of 63 regions identical; the residue is the queue at 80 instants (spacing 62/63 steps), all 0 -> n and admitted by the evidence-gated exception (count SET at 80 of 80 arrivals, 0 append-without-set). The guard run's orders and clock are byte-identical to the committed pair. Same world as libref-live-aisoak-v2: both blobs carry lockstep_state 9374267CD33534B7. worldtest: the same pre-existing slice-41 failure as v1.",
   "counts_guard": {
    "checked": true,
-   "source_run": "tmp/rc21_patrol/fixtures_finalF_20261110/runs/libref-replay-aisoak-v2/record",
+   "source_run": "tmp/runs/fixture-e3-driver/TL-REPORT-FULL-REPLAY/20261206T032149_9a034ea81b62/scratch/libref-replay-aisoak-v2/record/2026-12-06T03-25-41Z_menu_solo",
    "source_orders_sha256": "2d6416bc293be1d5aaed5516e377c100fefc78cec929c6ca99bf7e5228ae9bc0",
    "steps_measured": 5000,
    "phase_samples": {
